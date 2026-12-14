@@ -251,3 +251,5 @@ export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
 
 # TinyTeX (LaTeX local)
 export PATH="$PATH:$HOME/Library/TinyTeX/bin/universal-darwin"
+# Added by Kiro CLI
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="${PATH:+$PATH:}$HOME/.local/bin" ;; esac
