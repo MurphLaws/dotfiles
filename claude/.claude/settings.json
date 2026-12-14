@@ -37,7 +37,12 @@
       "mcp__plugin_engram_engram__mem_suggest_topic_key",
       "mcp__plugin_engram_engram__mem_update"
     ],
-    "defaultMode": "auto"
+    "defaultMode": "auto",
+    "deny": [
+      "Read(//Users/nicolaslasso/.engram-copilot/**)",
+      "Edit(//Users/nicolaslasso/.engram-copilot/**)",
+      "Write(//Users/nicolaslasso/.engram-copilot/**)"
+    ]
   },
   "model": "opus",
   "hooks": {
