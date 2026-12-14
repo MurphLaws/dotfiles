@@ -77,3 +77,4 @@ claude/.claude/plugins/claude-hud/config-cache/
 claude/.claude/plugins/claude-hud/context-cache/
 claude/.claude/plugins/claude-hud/speed-cache/
 claude/.claude/plugins/claude-hud/transcript-cache/
+claude/.claude/plugins/claude-hud/.claude-code-version-cache.json
