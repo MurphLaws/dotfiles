@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "engram": {
+      "type": "local",
+      "command": "/opt/homebrew/bin/engram",
+      "args": ["mcp", "--tools=agent"],
+      "env": {
+        "ENGRAM_DATA_DIR": "/Users/nicolaslasso/.engram-copilot"
+      },
+      "tools": ["*"]
+    }
+  }
+}

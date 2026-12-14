@@ -35,7 +35,7 @@ repetir sin riesgo. Hace lo que clonar solo no hace:
 ## 2. Manual (si no quieres el script)
 
 `brew bundle --file ~/dotfiles/Brewfile`, luego
-`stow zsh tmux nvim ghostty karabiner taskwarrior claude copilot`. Si un
+`stow zsh tmux nvim ghostty karabiner taskwarrior claude copilot engram`. Si un
 paquete falla con "existing target", mueve ese archivo a `.bak` y repite.
 
 ## 3. Notas por paquete
@@ -90,6 +90,17 @@ Cómo funciona cada pieza:
   peon-ping. Si las versiones nuevas de `peon-ping-setup` detectan
   Copilot solas, este archivo simplemente queda redundante, no estorba.
   Referencia: [Use hooks — GitHub Docs](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/use-hooks).
+
+- **Memoria engram separada**: `~/.copilot/mcp-config.json` registra el
+  MCP de engram con `ENGRAM_DATA_DIR=~/.engram-copilot`, así que Copilot
+  lee y escribe solo en `~/.engram-copilot/engram.db`. Claude Code sigue
+  en la ruta por defecto (`~/.engram/engram.db`); no se le cambia porque
+  su plugin vuelve a registrar el MCP en cada sesión sin variables de
+  entorno. Reinicia Copilot tras cambiar este archivo.
+
+- **Proyecto engram en `~`** (paquete `engram`): `~/.engram/config.json`
+  fija `project_name: dotfiles`. Sin él, engram rechaza escrituras desde
+  `~` porque hay varios repos git debajo (`ambiguous_project`).
 
 ## 5. Verificar
 

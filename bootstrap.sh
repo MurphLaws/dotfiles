@@ -4,7 +4,7 @@ set -euo pipefail
 
 DOTFILES="$(cd "$(dirname "$0")" && pwd)"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-PACKAGES=(zsh tmux nvim ghostty karabiner taskwarrior claude copilot)
+PACKAGES=(zsh tmux nvim ghostty karabiner taskwarrior claude copilot engram)
 
 say() { printf '\n==> %s\n' "$*"; }
 backup() { echo "    respaldo: $1 -> $1.bak-$STAMP"; mv "$1" "$1.bak-$STAMP"; }
