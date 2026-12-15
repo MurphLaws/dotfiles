@@ -1,19 +1,28 @@
 -- A three-pane notes app (sidebar · list · editor) inside Neovim, over plain
--- markdown files. The code lives in local-plugins/notes-ui.
+-- markdown files, plus the workbooks and maps used to read a cloned repo.
+-- The code lives in local-plugins/notes-ui.
 --
 -- Self-check:
 --   nvim --headless -c 'luafile ~/.config/nvim/local-plugins/notes-ui/test.lua' -c 'qa!'
+--   :checkhealth notes-ui
 return {
   dir = vim.fn.stdpath("config") .. "/local-plugins/notes-ui",
   name = "notes-ui",
-  cmd = "Notes",
-  keys = { { "<leader>nn", "<cmd>Notes<cr>", desc = "Notes (mockup)" } },
+  cmd = { "Notes", "NotesCapture", "NotesWorkbook" },
+  keys = {
+    { "<leader>nn", "<cmd>Notes<cr>", desc = "Notes" },
+    -- Capture the code under the cursor (or the selection) into the map of
+    -- the repo it belongs to, and land on the line where the note goes.
+    { "<leader>nc", ":NotesCapture<cr>", mode = { "n", "x" }, silent = true, desc = "Capture into the repo map" },
+    { "<leader>nw", "<cmd>NotesWorkbook<cr>", desc = "Make this repo a workbook" },
+  },
   config = function()
     require("notes-ui").setup({
+      -- The notes directory. Deliberately NOT ~/notes: the panel writes to
+      -- whatever it is pointed at, so it gets a dedicated tree of its own.
+      -- A repo's notes do not live here; they live inside the repo (`W`).
+      dir = "~/notes-ui",
       -- animate = false,  -- if the fade-in gets in the way
     })
-    -- The notes directory. Deliberately NOT ~/notes: the panel writes to
-    -- whatever it is pointed at, so it gets a dedicated tree of its own.
-    require("notes-ui.data").config.dir = vim.fn.expand("~/notes-ui")
   end,
 }

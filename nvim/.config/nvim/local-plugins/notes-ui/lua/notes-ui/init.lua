@@ -20,6 +20,9 @@ local data = require("notes-ui.data")
 local theme = require("notes-ui.theme")
 local icons = require("notes-ui.icons")
 local agents = require("notes-ui.agents")
+local workbooks = require("notes-ui.workbooks")
+local refs = require("notes-ui.refs")
+local codemap = require("notes-ui.map")
 
 local M = {}
 
@@ -29,6 +32,8 @@ M.config = {
   sidebar_width = 26,
   list_width = 46,
   animate = true, -- staggered fade-in
+  map_churn = 15, -- rows in the "what changes most" section of a repo map
+  home = nil, -- the personal vault; filled from data.config.dir on first open
 }
 
 local ns = vim.api.nvim_create_namespace("notes_ui")
@@ -48,6 +53,8 @@ local S = {
   geo = nil,
   saved_guicursor = nil,
   trail = nil, -- { idx = <row left behind>, step = 1..theme.TRAIL_STEPS }
+  workbook = nil, -- registered workbook in use; nil is the personal vault
+  origin = nil, -- the window the panel was opened from, where files open
 }
 
 local PANES = { "sidebar", "list", "body" }
@@ -547,7 +554,10 @@ local function render_header()
   local st = data.status_of(note.status)
   local meta = ("%s %s    %s %s   "):format(
     icons.notebook,
-    note.notebook ~= "" and note.notebook or vim.fn.fnamemodify(data.config.dir, ":t"),
+    -- In a workbook the vault is the repo's `.notes`, and ".notes" is a
+    -- useless thing to read: show the repo instead.
+    note.notebook ~= "" and note.notebook
+      or (S.workbook and S.workbook.label or vim.fn.fnamemodify(data.config.dir, ":t")),
     st and st.icon or "○",
     st and st.label or "No status"
   )
@@ -596,6 +606,42 @@ end
 -- Load the note body into the writable buffer. `loading` keeps the save
 -- autocmd from mistaking the load for an edit by the user.
 local loading = false
+-- Tags look the same everywhere they appear. The frontmatter is stripped from
+-- the body, so inside a note a tag is written inline as `#godot`; without this
+-- it would be the one place in the app where a tag reads as plain text.
+--
+-- Its own namespace, so repainting as you type does not wipe anything else.
+local body_ns = vim.api.nvim_create_namespace("notes_ui_body")
+
+local function highlight_body_tags(buf)
+  vim.api.nvim_buf_clear_namespace(buf, body_ns, 0, -1)
+  local in_code = false
+  for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    if line:match("^%s*```") then
+      in_code = not in_code
+    elseif not in_code then
+      -- Only a `#tag` with a letter after the hash: `#` on its own is a
+      -- markdown heading and `#1` is an issue number.
+      local at = 1
+      while true do
+        local from, to, tag = line:find("#(%a[%w_%-/]*)", at)
+        if not from then
+          break
+        end
+        -- Not in the middle of a word (a URL fragment, a colour).
+        local before = from > 1 and line:sub(from - 1, from - 1) or " "
+        if before:match("[%s%(%[]") or from == 1 then
+          pcall(vim.api.nvim_buf_set_extmark, buf, body_ns, row - 1, from - 1, {
+            end_col = to,
+            hl_group = theme.tag_hl(tag),
+          })
+        end
+        at = to + 1
+      end
+    end
+  end
+end
+
 local function load_body()
   local note = current_note()
   local buf = S.bufs.body
@@ -604,6 +650,7 @@ local function load_body()
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, note and note.body or { "" })
   vim.bo[buf].modified = false
   loading = false
+  highlight_body_tags(buf)
   if S.wins.body and vim.api.nvim_win_is_valid(S.wins.body) then
     pcall(vim.api.nvim_win_set_cursor, S.wins.body, { 1, 0 })
   end
@@ -613,6 +660,10 @@ end
 -- every keystroke would hammer the filesystem, writing only on close would
 -- lose work if nvim died.
 local save_timer = nil
+-- Declared here and defined further down: switching workbook has to restart
+-- the filesystem watcher, and that lives with the rest of the agent code.
+local on_external_change
+
 local function flush()
   if save_timer then
     save_timer:stop()
@@ -983,6 +1034,17 @@ local COMMANDS = {
       { "d", "Trash (nothing is deleted: moves to .trash/)" },
       { "y", "Copy the note reference — hands it to one agent" },
       { "x", "Take it back from the agent holding it" },
+      { "o", "Open the note in a buffer, outside the panel" },
+      { "g...", "The same from inside the note: gT, gp, gs, gy, go" },
+    },
+  },
+  {
+    group = "Code",
+    items = {
+      { "w", "Switch workbook (a repo with its notes inside it)" },
+      { "W", "Make a folder a workbook" },
+      { "M", "Map this repo (entry points, mass, churn)" },
+      { "gd", "Jump to the `path:line` under the cursor" },
     },
   },
   {
@@ -1150,6 +1212,189 @@ local function toggle_help()
   end
 end
 
+-- ------------------------------------------------------------- workbooks
+
+-- A workbook is a folder on disk whose notes live inside it, under `.notes/`.
+-- Switching to one repoints the whole panel: the vault, the watcher and the
+-- agent activity all follow, because they are all just that directory.
+
+local MAP_TITLE = "Map"
+
+local function workbook_label()
+  if S.workbook then
+    return S.workbook.label
+  end
+  return vim.fn.fnamemodify(M.config.home or data.config.dir, ":t")
+end
+
+-- The frame title doubles as the "where am I" indicator. Setting it means
+-- re-sending the geometry: a bordered float will not take a partial config.
+local function set_frame_title()
+  local win, g = S.wins.frame, S.geo
+  if not (win and vim.api.nvim_win_is_valid(win) and g) then
+    return
+  end
+  pcall(vim.api.nvim_win_set_config, win, {
+    relative = "editor",
+    row = g.frame.row,
+    col = g.frame.col,
+    width = g.frame.width,
+    height = g.frame.height,
+    title = (" %s  %s "):format(icons.app, workbook_label()),
+    title_pos = "center",
+  })
+end
+
+local function use_workbook(entry)
+  pcall(flush) -- a pending body write belongs to the vault we are leaving
+  S.workbook = entry
+  data.config.dir = entry and entry.notes or M.config.home or data.config.dir
+  vim.fn.mkdir(data.config.dir, "p")
+  data.load()
+  S.filter = { kind = "all" }
+  S.sidebar_idx, S.note_idx = 1, 1
+  S.trail = nil
+
+  if is_open() then
+    pcall(agents.stop)
+    agents.start(data.config.dir, on_external_change)
+    set_frame_title()
+    render_sidebar()
+    render_list()
+    show_note()
+    pcall(vim.api.nvim_win_set_cursor, S.wins.list, { 4, 0 })
+  end
+end
+
+M.use_workbook = use_workbook
+
+--- Register a folder as a workbook and switch to it. Defaults to the repo the
+--- panel was opened from, which is the answer nearly every time.
+local function new_workbook()
+  local origin = S.origin and vim.api.nvim_win_is_valid(S.origin) and vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(S.origin))
+  local default = (origin and origin ~= "" and workbooks.git_root(vim.fs.dirname(origin)))
+    or workbooks.git_root(vim.uv.cwd())
+    or vim.uv.cwd()
+
+  vim.ui.input({ prompt = "Workbook folder: ", default = default .. "/", completion = "dir" }, function(dir)
+    if not dir or vim.trim(dir) == "" then
+      return
+    end
+    dir = vim.trim(dir):gsub("/$", "")
+    if not vim.uv.fs_stat(dir) then
+      vim.notify(dir .. " does not exist", vim.log.levels.ERROR)
+      return
+    end
+    local entry = workbooks.add(dir)
+    use_workbook(entry)
+    vim.notify(("Workbook %s — notes in %s"):format(entry.label, entry.notes))
+  end)
+end
+
+local function pick_workbook()
+  local entries = {
+    { label = vim.fn.fnamemodify(M.config.home or data.config.dir, ":t") .. "  (personal)", entry = nil },
+  }
+  for _, wb in ipairs(workbooks.list()) do
+    table.insert(entries, { label = ("%s  %s"):format(wb.label, vim.fn.fnamemodify(wb.root, ":~")), entry = wb })
+  end
+  table.insert(entries, { label = "New workbook from a folder...", new = true })
+
+  vim.ui.select(entries, {
+    prompt = "Workbook",
+    format_item = function(item)
+      return item.label
+    end,
+  }, function(choice)
+    if not choice then
+      return
+    end
+    if choice.new then
+      new_workbook()
+    else
+      use_workbook(choice.entry)
+    end
+  end)
+end
+
+-- --------------------------------------------------------------- the map
+
+-- Generate (or regenerate) the map of the workbook's repository. The generated
+-- sections are replaced wholesale and everything you wrote under "What I
+-- understood" is kept: the churn and the sizes go stale, your notes do not.
+local function build_map()
+  if not S.workbook then
+    vim.notify("The map is per workbook. Press W to make this repo one.", vim.log.levels.WARN)
+    return
+  end
+
+  local existing
+  for _, note in ipairs(data.notes) do
+    if note.title == MAP_TITLE or note.title == ("Map of " .. S.workbook.label) then
+      existing = note
+      break
+    end
+  end
+
+  -- Keep whatever is written under the last heading. The generated sections
+  -- go stale every time the repo moves; your conclusions do not.
+  local kept = {}
+  if existing then
+    existing = data.reload_note(existing.path) or existing
+    local keeping = false
+    for _, line in ipairs(existing.body or {}) do
+      if line:match("^##%s+What I understood") then
+        keeping = true
+      elseif keeping then
+        table.insert(kept, line)
+      end
+    end
+  end
+
+  vim.notify("Mapping " .. S.workbook.label .. "...")
+  local lines = codemap.render(S.workbook.root, { churn = M.config.map_churn, label = S.workbook.label })
+  if #kept > 0 then
+    vim.list_extend(lines, kept)
+  end
+
+  local note = existing or data.create("Map of " .. S.workbook.label, "")
+  note.body = lines
+  note.pinned = true
+  data.set_tags(note, { "map" }) -- writes the frontmatter and saves
+  local fresh = data.reload_note(note.path) or note
+
+  rerender_keeping(fresh.id)
+  focus("body")
+  vim.notify(("Mapped %s — annotate the rows, delete the ones that do not matter"):format(S.workbook.label))
+end
+
+-- ------------------------------------------------------------ references
+
+-- Jump from a `path:line` in a note to the code it points at. Closes the
+-- panel: you asked to go and read the file, not to peek at it.
+local function goto_ref()
+  local buf = vim.api.nvim_get_current_buf()
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+
+  local ref = refs.parse(lines[row] or "")
+  if not ref then
+    vim.notify("No `path:line` reference on this line", vim.log.levels.WARN)
+    return
+  end
+
+  local root = S.workbook and S.workbook.root or data.config.dir
+  local anchor = refs.anchor(lines, row)
+  local origin = S.origin
+  pcall(flush)
+  M.close()
+
+  local ok, reason = refs.open(root, ref, anchor, origin)
+  if not ok then
+    vim.notify(reason, vim.log.levels.ERROR)
+  end
+end
+
 local function setup_keymaps()
   for _, pane in ipairs(PANES) do
     local buf = S.bufs[pane]
@@ -1162,6 +1407,9 @@ local function setup_keymaps()
     map(buf, "<C-c>", M.close, "Close notes")
     map(buf, "n", new_note, "New note")
     map(buf, "R", reload, "Reload from disk")
+    map(buf, "w", pick_workbook, "Switch workbook")
+    map(buf, "W", new_workbook, "Make a folder a workbook")
+    map(buf, "M", build_map, "Map this repo")
 
     -- Floating windows are outside the window layout tree, so the built-in
     -- <C-w>h/j/k/l do not reach them. These stand in for them.
@@ -1336,14 +1584,36 @@ local function setup_keymaps()
     map(buf, "b", filter_by_notebook, "Filter by notebook")
     map(buf, "/", filter_by_query, "Filter by query")
   end
-  map(S.bufs.list, "T", edit_tags, "Edit tags")
-  map(S.bufs.list, "r", rename_note, "Rename the title")
-  map(S.bufs.list, "m", move_note, "Move to another notebook")
-  map(S.bufs.list, "d", trash_note, "Trash the note")
+  local function toggle_pin()
+    local note = current_note()
+    if note then
+      note.pinned = not note.pinned
+      data.save(note)
+      rerender_keeping(note.id)
+    end
+  end
+
+  local function cycle_status()
+    local note = current_note()
+    if not note then
+      return
+    end
+    local order = { "none", "active", "onHold", "completed", "dropped" }
+    local at = 1
+    for i, k in ipairs(order) do
+      if k == note.status then
+        at = i
+      end
+    end
+    note.status = order[at % #order + 1]
+    data.save(note)
+    rerender_keeping(note.id)
+  end
+
   -- Handing a note to an agent: `y` copies its reference, and that reference
   -- is the grant. Whichever client presents it first claims the note; the
   -- others are refused, so a note given to Copilot stays invisible to Claude.
-  map(S.bufs.list, "y", function()
+  local function share_note()
     local note = current_note()
     if not note then
       return
@@ -1355,9 +1625,9 @@ local function setup_keymaps()
       vim.log.levels.WARN
     )
     rerender_keeping(note.id)
-  end, "Copy the note reference (hands it to one agent)")
+  end
 
-  map(S.bufs.list, "x", function()
+  local function revoke_note()
     local note = current_note()
     if not note then
       return
@@ -1372,7 +1642,46 @@ local function setup_keymaps()
       vim.log.levels.INFO
     )
     rerender_keeping(note.id)
-  end, "Take the note back from the agent holding it")
+  end
+
+  -- Open the note as an ordinary buffer, outside the app. The panel closes:
+  -- you asked for the file, not for a preview of it.
+  local function open_in_buffer()
+    local note = current_note()
+    if not note then
+      return
+    end
+    local path, origin = note.path, S.origin
+    pcall(flush)
+    M.close()
+    if origin and vim.api.nvim_win_is_valid(origin) then
+      vim.api.nvim_set_current_win(origin)
+    end
+    vim.cmd.edit(vim.fn.fnameescape(path))
+  end
+
+  -- The actions act on the selected note, so they work from every pane. In
+  -- the sidebar and the list they are the bare letter; in the body, where you
+  -- are typing, they go behind `g` — a notes editor that eats `p`, `d`, `r`
+  -- and `y` to pin and rename is worse than one you have to prefix.
+  local NOTE_ACTIONS = {
+    { "T", edit_tags, "Edit the note's tags" },
+    { "r", rename_note, "Rename the title" },
+    { "m", move_note, "Move to another notebook" },
+    { "d", trash_note, "Trash the note" },
+    { "p", toggle_pin, "Pin or unpin" },
+    { "s", cycle_status, "Cycle status" },
+    { "y", share_note, "Copy the note reference (hands it to one agent)" },
+    { "x", revoke_note, "Take the note back from the agent holding it" },
+    { "o", open_in_buffer, "Open the note in a buffer, outside the panel" },
+  }
+
+  for _, action in ipairs(NOTE_ACTIONS) do
+    local key, fn, desc = action[1], action[2], action[3]
+    map(S.bufs.list, key, fn, desc)
+    map(S.bufs.sidebar, key, fn, desc)
+    map(S.bufs.body, "g" .. key, fn, desc)
+  end
   map(S.bufs.list, "gg", function()
     move_list(-#S.notes)
   end, "First note")
@@ -1404,34 +1713,16 @@ local function setup_keymaps()
   map(S.bufs.list, "l", function()
     focus("body")
   end, "Edit the note")
-  map(S.bufs.list, "p", function()
-    local note = current_note()
-    if note then
-      note.pinned = not note.pinned
-      data.save(note)
-      rerender_keeping(note.id)
-    end
-  end, "Pin / unpin")
-  map(S.bufs.list, "s", function()
-    local note = current_note()
-    if not note then
-      return
-    end
-    local order = { "none", "active", "onHold", "completed", "dropped" }
-    local at = 1
-    for i, k in ipairs(order) do
-      if k == note.status then
-        at = i
-      end
-    end
-    note.status = order[at % #order + 1]
-    data.save(note)
-    rerender_keeping(note.id)
-  end, "Cycle status")
 
   map(S.bufs.body, "<Esc>", function()
     focus("list")
   end, "Back to the list")
+
+  -- gd where it already means "go to the definition". The list gets it too,
+  -- so a map note can be navigated without entering the body.
+  for _, buf in ipairs({ S.bufs.body, S.bufs.list }) do
+    map(buf, "gd", goto_ref, "Jump to the code the reference points at")
+  end
 end
 
 local function setup_autocmds()
@@ -1448,7 +1739,10 @@ local function setup_autocmds()
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     group = augroup,
     buffer = S.bufs.body,
-    callback = save_body,
+    callback = function()
+      save_body()
+      highlight_body_tags(S.bufs.body)
+    end,
   })
   vim.api.nvim_create_autocmd("WinEnter", {
     group = augroup,
@@ -1502,7 +1796,7 @@ end
 -- in place: amber dot in the list, a brief flash on the row, and the body
 -- reloaded when it is the note on screen.
 local flash_timer = nil
-local function on_external_change(kind, path)
+function on_external_change(kind, path)
   if not is_open() then
     return
   end
@@ -1621,6 +1915,25 @@ function M.open()
     return
   end
 
+  -- Where files opened from a reference will land, and the repo whose
+  -- workbook this should be.
+  S.origin = vim.api.nvim_get_current_win()
+  M.config.home = M.config.home or data.config.dir
+
+  -- Opening the panel from inside a registered workbook switches to it. The
+  -- notes of a repo live in that repo, so that is where you meant to be; the
+  -- frame title says which one you are in.
+  local name = vim.api.nvim_buf_get_name(0)
+  if name ~= "" then
+    local owner = workbooks.owning(name)
+    if owner and (not S.workbook or S.workbook.root ~= owner.root) then
+      S.workbook = owner
+      data.config.dir = owner.notes
+      S.filter = { kind = "all" }
+      S.sidebar_idx, S.note_idx = 1, 1
+    end
+  end
+
   theme.apply()
   data.load()
   agents.refresh(data.config.dir)
@@ -1639,7 +1952,7 @@ function M.open()
 
   S.wins.frame = float(S.bufs.frame, g.frame, {
     border = "rounded",
-    title = (" %s  Notes "):format(icons.app),
+    title = (" %s  %s "):format(icons.app, workbook_label()),
     title_pos = "center",
     footer = "  ?  commands  ",
     footer_pos = "right",
@@ -1705,8 +2018,105 @@ function M.setup(opts)
     opts = vim.tbl_extend("force", opts, { dir = nil })
   end
   M.config = vim.tbl_extend("force", M.config, opts)
+  M.config.home = data.config.dir
 end
 
-vim.api.nvim_create_user_command("Notes", M.toggle, { desc = "Notes (three-pane mockup)" })
+--- Append the cursor line (or a range) of the current buffer to the map of the
+--- workbook it belongs to, as an annotatable reference, and open the panel on
+--- it so the annotation is the next thing you type.
+---
+--- This is the whole loop: see something, keep where it is, say what it does.
+--- @param opts table|nil { from = <line>, to = <line> }
+function M.capture(opts)
+  opts = opts or {}
+  local path = vim.api.nvim_buf_get_name(0)
+  if path == "" then
+    vim.notify("This buffer is not a file", vim.log.levels.WARN)
+    return
+  end
+
+  local owner = workbooks.owning(path)
+  if not owner then
+    local root = workbooks.git_root(vim.fs.dirname(path))
+    if not root then
+      vim.notify("Not inside a workbook. Open the panel and press W.", vim.log.levels.WARN)
+      return
+    end
+    owner = workbooks.add(root)
+    vim.notify(("%s is a workbook now — notes in %s"):format(owner.label, owner.notes))
+  end
+
+  local lines = refs.capture(owner.root, opts)
+
+  if S.workbook and S.workbook.root == owner.root and is_open() then
+    pcall(flush)
+  end
+  S.workbook = owner
+  data.config.dir = owner.notes
+  data.load()
+
+  local note
+  for _, candidate in ipairs(data.notes) do
+    if candidate.title == "Map of " .. owner.label then
+      note = candidate
+      break
+    end
+  end
+  if not note then
+    note = data.create("Map of " .. owner.label, "")
+    note.body = codemap.render(owner.root, { churn = M.config.map_churn, label = owner.label })
+  end
+
+  -- At the end of the note, which is inside the section you annotate in.
+  local body = vim.deepcopy(note.body or {})
+  if #body > 0 and vim.trim(body[#body]) ~= "" then
+    table.insert(body, "")
+  end
+  vim.list_extend(body, lines)
+  note.body = body
+  data.save(note)
+
+  M.close()
+  M.open()
+  for i, candidate in ipairs(S.notes) do
+    if candidate.path == note.path then
+      S.note_idx = i
+      break
+    end
+  end
+  M.goto_capture(note)
+end
+
+--- Put the cursor at the end of the last reference of `note` in the body pane.
+function M.goto_capture(note)
+  render_list()
+  show_note()
+  focus("body")
+  local buf = S.bufs.body
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  for i = #lines, 1, -1 do
+    if refs.parse(lines[i]) then
+      pcall(vim.api.nvim_win_set_cursor, S.wins.body, { i, #lines[i] })
+      vim.cmd("startinsert!")
+      return
+    end
+  end
+end
+
+vim.api.nvim_create_user_command("Notes", M.toggle, { desc = "Notes" })
+
+-- Works from any buffer, with or without a range:
+--
+--     :NotesCapture          the cursor line
+--     :'<,'>NotesCapture     the selection
+vim.api.nvim_create_user_command("NotesCapture", function(cmd)
+  M.capture(cmd.range > 0 and { from = cmd.line1, to = cmd.line2 } or nil)
+end, { range = true, desc = "Capture this code location into the repo's map" })
+
+vim.api.nvim_create_user_command("NotesWorkbook", function(cmd)
+  local entry = workbooks.add(cmd.args ~= "" and cmd.args or (workbooks.git_root(vim.uv.cwd()) or vim.uv.cwd()))
+  M.use_workbook(entry)
+  vim.notify(("Workbook %s — notes in %s"):format(entry.label, entry.notes))
+end, { nargs = "?", complete = "dir", desc = "Register a folder as a workbook" })
 
 return M

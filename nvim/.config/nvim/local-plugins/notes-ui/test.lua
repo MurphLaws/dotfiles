@@ -253,5 +253,88 @@ nu.close()
 assert(not win_of("frame"), "windows were left open after closing")
 assert(vim.o.guicursor == guicursor or vim.o.guicursor ~= "a:NotesHiddenCursor/lCursor", "the cursor was left hidden")
 
+-- ----------------------------------------------------- workbooks and refs
+
+-- A throwaway git repo: the map reads git, and a map with no churn section
+-- would leave the most useful part of it untested.
+local repo = vim.fn.tempname()
+vim.fn.mkdir(repo .. "/src", "p")
+vim.fn.writefile({ "import os", "", "def main():", "    return 1" }, repo .. "/main.py")
+vim.fn.writefile({ "def helper():", "    pass" }, repo .. "/src/helper.py")
+local function git(...)
+  vim.system({ "git", "-C", repo, ... }, { env = {
+    GIT_AUTHOR_NAME = "t", GIT_AUTHOR_EMAIL = "t@t", GIT_COMMITTER_NAME = "t", GIT_COMMITTER_EMAIL = "t@t",
+  } }):wait()
+end
+git("init", "-q")
+git("add", "-A")
+git("commit", "-qm", "one")
+vim.fn.writefile({ "import os", "import sys", "", "def main():", "    return 2" }, repo .. "/main.py")
+git("commit", "-qam", "two")
+
+local workbooks = require("notes-ui.workbooks")
+-- A registry of its own: the real one belongs to the user.
+workbooks.state_file = vim.fn.tempname() .. "/workbooks.json"
+
+local wb = workbooks.add(repo)
+-- The root is resolved, so compare against it and not against the (possibly
+-- symlinked) path the test handed in.
+assert(wb.notes == wb.root .. "/.notes", "the notes directory is not inside the repo")
+assert(vim.uv.fs_stat(wb.notes), "the notes directory was not created")
+assert(#workbooks.list() == 1 and workbooks.add(repo).root == wb.root, "registering twice must not duplicate")
+
+local excluded = table.concat(vim.fn.readfile(repo .. "/.git/info/exclude"), "\n")
+assert(excluded:find(".notes/", 1, true), "the notes directory was not git-excluded")
+
+local owned = workbooks.owning(repo .. "/src/helper.py")
+assert(owned and owned.root == wb.root, "a file inside the repo did not find its workbook")
+assert(workbooks.owning("/etc/hosts") == nil, "a file outside any workbook must own nothing")
+
+local codemap = require("notes-ui.map")
+local lines = codemap.render(repo, { label = "demo" })
+local text = table.concat(lines, "\n")
+assert(text:find("# Map of demo", 1, true), "the map has no title")
+assert(text:find("`main.py:1`", 1, true), "the entry point was not found")
+assert(text:find("## Where the code is", 1, true), "the mass table is missing")
+assert(text:find("What changes most", 1, true), "the churn section is missing")
+assert(text:find("`main.py:1` %— %(2%)"), "main.py should be the most-touched file")
+
+-- References: the anchor is what makes the jump survive the file moving.
+local refs = require("notes-ui.refs")
+local note_lines = {
+  "- `main.py:4` — the only return",
+  "  > def main():",
+  "- `nope` — not a reference",
+}
+local ref = refs.parse(note_lines[1])
+assert(ref and ref.path == "main.py" and ref.line == 4, "the reference did not parse")
+assert(refs.parse(note_lines[3]) == nil, "prose in backticks must not parse as a reference")
+assert(refs.anchor(note_lines, 1) == "def main():", "the anchor was not read")
+assert(refs.anchor(note_lines, 3) == nil, "a reference with no quote has no anchor")
+
+-- main.py gained an import, so `def main():` moved from line 3 to line 4 and
+-- the recorded 4 is now the wrong line. The anchor has to find it again.
+vim.fn.writefile({ "import os", "import sys", "import json", "", "def main():", "    return 2" }, repo .. "/main.py")
+vim.cmd("enew")
+local origin = vim.api.nvim_get_current_win()
+assert(refs.open(repo, { path = "main.py", line = 4 }, "def main():", origin), "the jump failed")
+assert(vim.api.nvim_win_get_cursor(0)[1] == 5, "the anchor did not follow the line that moved")
+assert(refs.open(repo, { path = "gone.py", line = 1 }, nil, origin) == false, "a missing file must not open")
+
+-- A capture of a range carries the anchor and the code, with the path made
+-- relative to the workbook.
+vim.api.nvim_win_set_cursor(0, { 5, 0 })
+local captured = refs.capture(repo, { from = 5, to = 6 })
+assert(captured[1]:find("`main.py:5`", 1, true), "the capture has the wrong path or line: " .. captured[1])
+assert(captured[2] == "  > def main():", "the capture has no anchor: " .. captured[2])
+assert(vim.tbl_contains(captured, "      return 2"), "the capture lost the code")
+
+assert(workbooks.remove(repo), "the workbook could not be removed")
+assert(workbooks.owning(repo .. "/main.py") == nil, "a removed workbook still owns its files")
+
+vim.cmd("enew!")
+vim.fn.delete(vim.fn.fnamemodify(workbooks.state_file, ":h"), "rf")
+vim.fn.delete(repo, "rf")
+
 vim.fn.delete(root, "rf")
 print("notes-ui: all checks passed")
