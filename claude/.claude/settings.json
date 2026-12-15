@@ -40,8 +40,7 @@
     "defaultMode": "auto",
     "deny": [
       "Read(//Users/nicolaslasso/.engram-copilot/**)",
-      "Edit(//Users/nicolaslasso/.engram-copilot/**)",
-      "Write(//Users/nicolaslasso/.engram-copilot/**)"
+      "Edit(//Users/nicolaslasso/.engram-copilot/**)"
     ]
   },
   "model": "opus",
