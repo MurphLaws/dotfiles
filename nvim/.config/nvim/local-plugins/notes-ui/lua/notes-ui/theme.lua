@@ -30,6 +30,11 @@ local function blend(a, b, amount)
   )
 end
 
+-- How many frames the selection trail lasts. The highlight groups and the
+-- timer that walks them both read this.
+M.TRAIL_STEPS = 3
+local TRAIL_STEPS = M.TRAIL_STEPS
+
 function M.palette()
   local text = hexof("Normal", "fg", "#e6e6e6")
   local muted = hexof("Comment", "fg", "#6b7280")
@@ -89,6 +94,10 @@ function M.apply()
   set("FrameTitle", { fg = p.accent, bold = true })
   set("FrameFooter", { fg = p.faint })
 
+  set("HelpKey", { fg = p.accent, bold = true })
+  set("HelpGroup", { fg = p.faint, bold = true })
+  set("HelpText", { fg = p.text })
+
   set("StatusActive", { fg = p.blue })
   set("StatusOnHold", { fg = p.yellow })
   set("StatusCompleted", { fg = p.green })
@@ -100,21 +109,68 @@ function M.apply()
   set("AgentRead", { fg = p.green })
   set("AgentWrite", { fg = p.yellow })
   set("Unread", { fg = p.yellow })
+  -- Agent access: the one thing in the panel worth noticing at a glance.
+  set("Shared", { fg = p.purple, bold = true })
   set("AgentCount", { fg = p.text, bold = true })
   -- The row flash while an agent is working, as in Inkdrop: teal for a read,
   -- amber for a write.
   set("FlashRead", { bg = blend_hl(p.green, p.sel_bg) })
   set("FlashWrite", { bg = blend_hl(p.yellow, p.sel_bg) })
 
-  for name, color in pairs({ work = p.blue, personal = p.green, bug = p.red, research = p.purple }) do
-    set("Tag" .. name:sub(1, 1):upper() .. name:sub(2), { fg = color })
+  -- Selection trail: the row you just left keeps a fading ghost of the
+  -- selection for three frames, so a jump reads as movement instead of a cut.
+  -- Trail1 is the freshest, Trail3 the faintest.
+  local ground = hexof("Normal", "bg", "#1e2030")
+  for i = 1, TRAIL_STEPS do
+    local amount = (TRAIL_STEPS + 1 - i) / (TRAIL_STEPS + 1)
+    set("Trail" .. i, { bg = blend(ground, p.sel_bg, amount) })
+    set("TrailBar" .. i, {
+      fg = blend(ground, p.accent, amount),
+      bg = blend(ground, p.sel_bg, amount),
+    })
   end
-  set("TagDefault", { fg = p.muted })
+
+  -- Tags are declared nowhere, so the color comes from the name itself: same
+  -- name, same color, always. Each is drawn as a chip (a faint background of
+  -- the same hue) so it stands out in a list full of grey text.
+  M._tag_palette = { p.blue, p.green, p.yellow, p.purple, p.red, p.accent }
+  M._tag_base = p.sel_bg
+  M._tag_made = {}
 end
 
-function M.tag_hl(tag)
-  local known = { work = "TagWork", personal = "TagPersonal", bug = "TagBug", research = "TagResearch" }
-  return "Notes" .. (known[tag] or "TagDefault")
+-- Sum of the name's bytes: cheap, stable across sessions, and spreads well
+-- over a small palette.
+local function tag_index(tag)
+  local sum = 0
+  for i = 1, #tag do
+    sum = sum + tag:byte(i) * i
+  end
+  return (sum % #M._tag_palette) + 1
+end
+
+local function sanitize(tag)
+  return (tag:gsub("%W", "_"))
+end
+
+-- Returns a tag's chip highlight group, creating it on first use. `plain`
+-- gives the background-less variant used in the sidebar.
+function M.tag_hl(tag, plain)
+  if not M._tag_palette then
+    M.apply()
+  end
+  local key = (plain and "p:" or "c:") .. tag
+  if M._tag_made[key] then
+    return M._tag_made[key]
+  end
+  local color = M._tag_palette[tag_index(tag)]
+  local name = "NotesTag" .. (plain and "Dot" or "Chip") .. sanitize(tag)
+  if plain then
+    vim.api.nvim_set_hl(0, name, { fg = color, bold = true })
+  else
+    vim.api.nvim_set_hl(0, name, { fg = color, bg = blend(M._tag_base, color, 0.22), bold = true })
+  end
+  M._tag_made[key] = name
+  return name
 end
 
 return M

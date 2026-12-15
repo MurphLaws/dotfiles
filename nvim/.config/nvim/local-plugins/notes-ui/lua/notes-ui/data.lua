@@ -16,7 +16,19 @@
 --   title: Build a habit tracker
 --   tags: []
 --   status: none
+--   id: 3f9a2c71
 --   ---
+--
+-- ACCESS. An agent sees nothing in this vault by default. You hand a note over
+-- by copying its reference (`y` in the list) and pasting it into the agent's
+-- chat; that reference is the grant. The first client to use it claims the
+-- note, and from then on only that client can read or write it — a note you
+-- handed to Copilot stays invisible to Claude, and the other way round. `x`
+-- takes it back.
+--
+-- The grants live in <vault>/.agent-grants.json, keyed by the note `id`, so
+-- they survive renames and moves. The MCP server is the only thing that reads
+-- them; this module writes them and shows them.
 --
 -- Existing frontmatter is never rewritten wholesale: saving only touches the
 -- `status` and `pinned` lines, which are the only fields this UI mutates.
@@ -83,6 +95,8 @@ local function split_note(lines)
         fields.status = value
       elseif key == "pinned" then
         fields.pinned = value == "true"
+      elseif key == "id" then
+        fields.id = value
       elseif key == "tags" then
         fields.tags = {}
         local inline = value:match("^%[(.*)%]$")
@@ -179,6 +193,7 @@ local function read_note(path, notebook)
     tags = fields.tags or {},
     status = fields.status or "none",
     pinned = fields.pinned or false,
+    note_id = fields.id,
     unread = false,
     mtime = stat.mtime.sec,
     date = relative_age(stat.mtime.sec),
@@ -277,6 +292,9 @@ function M.save(note)
   local front = vim.deepcopy(note.front or {})
   set_front(front, "status", note.status or "none")
   set_front(front, "pinned", tostring(note.pinned or false))
+  if note.note_id then
+    set_front(front, "id", note.note_id)
+  end
 
   local lines = { "---" }
   vim.list_extend(lines, front)
@@ -320,6 +338,7 @@ function M.create(title, notebook)
     unread = false,
     mtime = os.time(),
     date = "today",
+    note_id = M.new_id(),
     front = { "title: " .. title, "tags: []" },
     body = { "" },
   }
@@ -328,9 +347,162 @@ function M.create(title, notebook)
   return note
 end
 
+-- Moves a note to .trash/ instead of deleting it. Nothing is ever removed.
+function M.trash(note)
+  local relative = note.path:sub(#M.config.dir + 2)
+  local target = M.config.dir .. "/.trash/" .. relative
+  vim.fn.mkdir(vim.fn.fnamemodify(target, ":h"), "p")
+  if vim.uv.fs_stat(target) then
+    target = target:gsub("%.md$", "-" .. os.time() .. ".md")
+  end
+  os.rename(note.path, target)
+  for i, n in ipairs(M.notes) do
+    if n.path == note.path then
+      table.remove(M.notes, i)
+      break
+    end
+  end
+  return target
+end
+
+-- Moves a note to another notebook: the notebook *is* the directory, so this
+-- is a rename on disk.
+function M.move(note, notebook)
+  local dir = M.config.dir .. (notebook ~= "" and ("/" .. notebook) or "")
+  vim.fn.mkdir(dir, "p")
+  local target = dir .. "/" .. vim.fn.fnamemodify(note.path, ":t")
+  if target == note.path then
+    return note
+  end
+  os.rename(note.path, target)
+  note.path, note.id, note.notebook = target, target, notebook
+  return note
+end
+
+-- Changes the displayed title. The file name is left alone on purpose: links
+-- to the note keep working, and the title lives in the frontmatter anyway.
+function M.rename(note, title)
+  note.title = title
+  local front = vim.deepcopy(note.front or {})
+  set_front(front, "title", title)
+  note.front = front
+  M.save(note)
+end
+
+function M.set_tags(note, tags)
+  note.tags = tags
+  local front = {}
+  local skipping = false
+  for _, line in ipairs(note.front or {}) do
+    if line:match("^tags:") then
+      skipping = true
+    elseif skipping and line:match("^%s*%-%s") then
+      -- sigue siendo parte de la lista de tags en bloque
+    else
+      skipping = false
+      table.insert(front, line)
+    end
+  end
+  table.insert(front, "tags: [" .. table.concat(tags, ", ") .. "]")
+  note.front = front
+  M.save(note)
+end
+
+-- ── Agent grants ───────────────────────────────────────────────────────────
+-- The grant file is the shared state between this panel and the MCP server.
+-- Shape:  { ["3f9a2c71"] = { client = "Claude Code" | vim.NIL, at = 1797… } }
+-- A grant with no client yet is pending: the next client to present the
+-- reference claims it.
+
+local function grants_path()
+  return M.config.dir .. "/.agent-grants.json"
+end
+
+function M.grants()
+  local path = grants_path()
+  if not vim.uv.fs_stat(path) then
+    return {}
+  end
+  local ok, decoded = pcall(vim.json.decode, table.concat(vim.fn.readfile(path), "\n"))
+  return (ok and type(decoded) == "table") and decoded or {}
+end
+
+local function write_grants(grants)
+  vim.fn.mkdir(M.config.dir, "p")
+  vim.fn.writefile(vim.split(vim.json.encode(grants), "\n"), grants_path())
+end
+
+-- Eight hex characters: short enough to paste into a chat, wide enough that
+-- guessing one is not a way in.
+function M.new_id()
+  return ("%08x"):format(math.random(0, 0xFFFFFFFF))
+end
+
+-- Gives the note an id if it has none. Ids are only minted when a note is
+-- handed over, so an untouched vault carries no identifiers at all.
+local function ensure_id(note)
+  if not note.note_id then
+    note.note_id = M.new_id()
+    M.save(note)
+  end
+  return note.note_id
+end
+
+--- Hands a note to whichever agent uses the reference first.
+--- @return string the reference to paste into the agent's chat
+function M.share(note)
+  local id = ensure_id(note)
+  local grants = M.grants()
+  grants[id] = { client = vim.NIL, at = os.time() }
+  write_grants(grants)
+  return "note:" .. id
+end
+
+--- Takes the note back from whoever holds it.
+function M.revoke(note)
+  if not note.note_id then
+    return
+  end
+  local grants = M.grants()
+  grants[note.note_id] = nil
+  write_grants(grants)
+end
+
+--- nil when nobody holds it, "pending" while waiting for the first client, or
+--- the client's name once claimed.
+--- @param grants table|nil las concesiones ya leídas, para no releer el
+---   archivo una vez por nota al repintar la lista
+function M.holder(note, grants)
+  if not note.note_id then
+    return nil
+  end
+  local grant = (grants or M.grants())[note.note_id]
+  if not grant then
+    return nil
+  end
+  if grant.client == nil or grant.client == vim.NIL then
+    return "pending"
+  end
+  return grant.client
+end
+
+-- All tags in use, with how many notes carry each one.
+function M.tag_counts()
+  local counts = {}
+  for _, note in ipairs(M.notes) do
+    for _, tag in ipairs(note.tags) do
+      counts[tag] = (counts[tag] or 0) + 1
+    end
+  end
+  return counts
+end
+
 -- ---------------------------------------------------------------- querying
 
 function M.count(filter)
+  if filter and filter.kind == "agent" and not filter.grants then
+    filter = vim.tbl_extend("force", filter, { grants = M.grants() })
+  end
   local n = 0
   for _, note in ipairs(M.notes) do
     if M.matches(note, filter) then
@@ -340,7 +512,70 @@ function M.count(filter)
   return n
 end
 
--- A filter is { kind = "all"|"notebook"|"status"|"tag"|"templates", value = ... }.
+-- Matches a written query against a note. Same language as the MCP server:
+--
+--   tag:godot status:active "doble salto" -tag:archivo
+--
+-- A bare term searches title and body; a leading `-` negates any term.
+-- Splits a query into terms, honouring quotes, so `title:"double jump"` or
+-- `"no comments"` count as a single term.
+local function tokenize(query)
+  local terms, i = {}, 1
+  while i <= #query do
+    local char = query:sub(i, i)
+    if char:match("%s") then
+      i = i + 1
+    else
+      local term = ""
+      while i <= #query and not query:sub(i, i):match("%s") do
+        if query:sub(i, i) == '"' then
+          local close = query:find('"', i + 1, true) or #query + 1
+          term = term .. query:sub(i + 1, close - 1)
+          i = close + 1
+        else
+          term = term .. query:sub(i, i)
+          i = i + 1
+        end
+      end
+      if term ~= "" then
+        table.insert(terms, term)
+      end
+    end
+  end
+  return terms
+end
+
+local function matches_query(note, query)
+  for _, raw in ipairs(tokenize(query)) do
+    local negated = raw:sub(1, 1) == "-"
+    local term = negated and raw:sub(2) or raw
+    local key, value = term:match("^(%w+):(.+)$")
+    local hit
+
+    if key == "tag" then
+      hit = vim.tbl_contains(note.tags, value)
+    elseif key == "book" or key == "notebook" then
+      hit = note.notebook == value or vim.startswith(note.notebook, value .. "/")
+    elseif key == "status" then
+      hit = note.status == value
+    elseif key == "title" then
+      hit = note.title:lower():find(value:lower(), 1, true) ~= nil
+    elseif key == "pinned" then
+      hit = note.pinned == (value == "true")
+    else
+      local needle = term:lower()
+      hit = note.title:lower():find(needle, 1, true) ~= nil
+        or table.concat(note.body, "\n"):lower():find(needle, 1, true) ~= nil
+    end
+
+    if hit == negated then
+      return false
+    end
+  end
+  return true
+end
+
+-- A filter is { kind = "all"|"notebook"|"status"|"tag"|"query"|"templates", value = ... }.
 -- A notebook matches its sub-notebooks too, the way a collapsed notebook does
 -- in Inkdrop.
 function M.matches(note, filter)
@@ -352,12 +587,19 @@ function M.matches(note, filter)
     return note.status == filter.value
   elseif filter.kind == "tag" then
     return vim.tbl_contains(note.tags, filter.value)
+  elseif filter.kind == "query" then
+    return matches_query(note, filter.value)
+  elseif filter.kind == "agent" then
+    return M.holder(note, filter.grants) ~= nil
   end
   return false
 end
 
 -- Pinned first; within each group, most recently modified first.
 function M.list(filter)
+  if filter and filter.kind == "agent" and not filter.grants then
+    filter = vim.tbl_extend("force", filter, { grants = M.grants() })
+  end
   if filter and filter.kind == "templates" then
     return M.templates or {}
   end

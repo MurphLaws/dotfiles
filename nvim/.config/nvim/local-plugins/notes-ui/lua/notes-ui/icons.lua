@@ -16,5 +16,6 @@ return {
   agent = "\xEF\x84\xA0", -- U+F120  terminal; stands in for the client icon
   chevron_down = "\xEF\x81\xB8", -- U+F078  chevron-down
   chevron_right = "\xEF\x81\x94", -- U+F054  chevron-right
+  unlocked = "\xEF\x82\x9C", -- U+F09C  unlock-alt: the note is visible to agents
   dot = "\xE2\x97\x8F", -- U+25CF  ● (not PUA, kept here for symmetry)
 }

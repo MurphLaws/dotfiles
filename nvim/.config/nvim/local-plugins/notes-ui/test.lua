@@ -130,6 +130,39 @@ vim.fn.writefile({ "---", "title: Touched by an agent", "---", "", "new body" },
 local refreshed = data.reload_note(target.path)
 assert(refreshed.title == "Touched by an agent", "reload_note must re-read the file")
 
+-- Typed filter, same language as the MCP server. It builds a known note:
+-- by this point the fixtures have been changed by the earlier steps.
+nu.close()
+data.config.dir = root
+nu.open()
+local target = data.create("Note to filter", "")
+data.set_tags(target, { "work", "filter" })
+target.status = "active"
+data.save(target)
+data.load()
+
+assert(#data.list({ kind = "query", value = "tag:filter" }) == 1, "tag: returned nothing")
+assert(#data.list({ kind = "query", value = "status:active tag:filter" }) == 1, "combined qualifiers")
+assert(#data.list({ kind = "query", value = "tag:filter -tag:work" }) == 0, "negation -tag: was not applied")
+assert(#data.list({ kind = "query", value = "tag:does-not-exist" }) == 0, "an unknown tag must match nothing")
+assert(#data.list({ kind = "query", value = 'title:"to filter"' }) == 1, "title: with a phrase")
+
+-- Note actions: rename, move and trash.
+data.rename(target, "Renamed")
+assert(table.concat(vim.fn.readfile(target.path), "\n"):match("title: Renamed"), "rename did not write")
+data.move(target, "archive")
+assert(target.path:match("/archive/"), "move did not change the directory: " .. target.path)
+assert(vim.uv.fs_stat(target.path), "the moved file does not exist")
+local gone = data.trash(target)
+assert(not vim.uv.fs_stat(target.path), "trash did not move the file")
+assert(vim.uv.fs_stat(gone), "the file never reached the trash")
+
+-- Tag colors: deterministic, and the chip differs from the plain variant.
+local theme = require("notes-ui.theme")
+theme.apply()
+assert(theme.tag_hl("godot") == theme.tag_hl("godot"), "a tag's color must be stable")
+assert(theme.tag_hl("godot") ~= theme.tag_hl("godot", true), "chip and plain are different groups")
+
 -- The empty state holds up: no notes, no notebooks, no tags, no agents.
 nu.close()
 data.config.dir = vim.fn.tempname()
@@ -137,8 +170,83 @@ vim.fn.mkdir(data.config.dir, "p")
 nu.open()
 assert(text_of("list"):match("No notes yet"), "the empty list must say so")
 assert(not text_of("sidebar"):match("NOTEBOOKS"), "an empty NOTEBOOKS section must not be drawn")
-assert(not text_of("sidebar"):match("agent"), "the agent section must hide while nothing is connected")
+assert(
+  not text_of("sidebar"):match("agent connected"),
+  "the activity section must hide while nothing is connected"
+)
+assert(text_of("sidebar"):match("Shared with agents"), "the shared row is always there")
 assert(text_of("sidebar"):match("STATUS"), "the fixed STATUS section must stay")
+
+-- ── Edge cases: the paths that break in real use ────────────────────────────
+nu.close()
+
+-- A vault that does not exist yet must not throw; it is the first-run state.
+data.config.dir = vim.fn.tempname() .. "/not-created"
+nu.open()
+assert(win_of("frame"), "the panel must open on a missing vault")
+assert(text_of("list"):match("No notes yet"), "a missing vault reads as empty")
+nu.close()
+
+-- A note with no frontmatter at all: title falls back to the heading.
+local edge = vim.fn.tempname()
+vim.fn.mkdir(edge, "p")
+vim.fn.writefile({ "# Bare note", "", "no frontmatter here" }, edge .. "/bare.md")
+vim.fn.writefile({ "---", "title: Weird", "---" }, edge .. "/empty-body.md")
+data.config.dir = edge
+nu.open()
+assert(#data.notes == 2, "both edge notes should load, got " .. #data.notes)
+local by = {}
+for _, n in ipairs(data.notes) do
+  by[n.title] = n
+end
+assert(by["Bare note"], "heading fallback failed")
+assert(by["Weird"], "a note with an empty body must still load")
+
+-- Saving a note that had no frontmatter must not lose the body.
+data.save(by["Bare note"])
+local text = table.concat(vim.fn.readfile(by["Bare note"].path), "\n")
+assert(text:match("no frontmatter here"), "saving dropped the body")
+assert(text:match("status: none"), "saving did not add the managed fields")
+
+-- A title that slugs to nothing must still produce a file.
+local odd = data.create("¿?¡!", "")
+assert(vim.uv.fs_stat(odd.path), "a title with no word characters produced no file")
+
+-- Handing a note over, and taking it back.
+assert(data.holder(odd) == nil, "a new note must be held by nobody")
+local ref = data.share(odd)
+assert(ref:match("^note:%x%x%x%x%x%x%x%x$"), "unexpected reference: " .. ref)
+assert(data.holder(odd) == "pending", "a fresh grant waits for its first client")
+assert(#data.list({ kind = "agent" }) == 1, "the shared filter must find the note")
+data.load()
+local reloaded
+for _, n in ipairs(data.notes) do
+  if n.note_id == odd.note_id then
+    reloaded = n
+  end
+end
+assert(reloaded, "the id did not survive a reload")
+assert(data.holder(reloaded) == "pending", "the grant did not survive a reload")
+
+-- A claimed note names its holder, and only that client can hold it.
+local grants = data.grants()
+grants[odd.note_id].client = "GitHub Copilot"
+vim.fn.writefile(vim.split(vim.json.encode(grants), "\n"), data.config.dir .. "/.agent-grants.json")
+assert(data.holder(reloaded) == "GitHub Copilot", "the holder is not reported")
+
+data.revoke(reloaded)
+assert(data.holder(reloaded) == nil, "taking it back did not work")
+assert(#data.list({ kind = "agent" }) == 0, "the note is still listed as shared")
+
+-- The open note disappearing underneath (an agent trashing it) must not throw.
+local victim = data.list({ kind = "all" })[1]
+vim.fn.delete(victim.path)
+assert(data.reload_note(victim.path) == nil, "reload_note must report a vanished note")
+assert(not vim.tbl_contains(vim.tbl_map(function(n) return n.path end, data.notes), victim.path),
+  "a vanished note must leave the list")
+
+nu.close()
+vim.fn.delete(edge, "rf")
 
 local guicursor = vim.o.guicursor
 nu.close()

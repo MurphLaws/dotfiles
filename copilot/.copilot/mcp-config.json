@@ -3,11 +3,31 @@
     "engram": {
       "type": "local",
       "command": "/opt/homebrew/bin/engram",
-      "args": ["mcp", "--tools=agent"],
+      "args": [
+        "mcp",
+        "--tools=agent"
+      ],
       "env": {
         "ENGRAM_DATA_DIR": "/Users/nicolaslasso/.engram-copilot"
       },
-      "tools": ["*"]
+      "tools": [
+        "*"
+      ]
+    },
+    "notes": {
+      "type": "local",
+      "command": "/opt/homebrew/bin/uv",
+      "args": [
+        "run",
+        "--quiet",
+        "/Users/nicolaslasso/.local/bin/notes-mcp.py"
+      ],
+      "env": {
+        "NOTES_DIR": "/Users/nicolaslasso/notes-ui"
+      },
+      "tools": [
+        "*"
+      ]
     }
   }
 }

@@ -23,6 +23,45 @@ mismo, así que cualquier cosa que escribas aparece en la UI al instante.
 El notebook **es** el directorio. Para mover una nota de notebook se mueve el
 archivo; no hay campo que cambiar.
 
+## Acceso: solo ves las notas que te han entregado, una por una
+
+**Por defecto no ves nada.** El vault entero es invisible: `list_notes` vuelve
+vacío, `read_note` falla y ni las etiquetas ni los notebooks del resto salen en
+`list_tags` o `list_notebooks`. No es un filtro que puedas desactivar.
+
+Una nota llega hasta ti de una sola forma: Nicolás la abre en el panel de
+Neovim, pulsa `y` y te pega la **referencia** que sale de ahí.
+
+```
+note:3f9a2c71
+```
+
+Esa referencia es el único identificador que las herramientas aceptan. Las
+rutas no sirven: `read_note(ref="work/algo.md")` falla aunque el archivo
+exista.
+
+**Una referencia es para un solo agente.** La primera sesión que la usa se
+queda con la nota, y a partir de ahí los demás clientes (Copilot, otra sesión
+de Claude) reciben el mismo «no tienes acceso» que recibirías tú con una nota
+ajena. Lo que Nicolás le entrega a Copilot no pasa por aquí, y al revés. Por
+eso no hay nada que negociar cuando una nota no aparece.
+
+Cuando una nota que esperabas no aparezca:
+
+- **Pídele la referencia.** «No tengo esa nota; ábrela en el panel, pulsa `y`
+  y pégame la referencia.»
+- **No la busques por otro camino.** Nada de `grep`, `cat`, `find` ni Read
+  sobre `~/notes-ui`. Saltarse el MCP es saltarse el permiso, y las
+  herramientas de archivo no están ahí para eso.
+- **No pruebes referencias.** Son aleatorias; adivinar ids es exactamente lo
+  que el modelo impide, y queda registrado.
+- **No deduzcas su contenido** a partir de nombres de archivo o rutas que
+  hayas visto en otro sitio.
+
+Las notas que creas tú quedan a tu nombre y `create_note` te devuelve su
+referencia: guárdala, es con lo que la vuelves a abrir. Si Nicolás la recupera
+con `x` en el panel, dejas de verla.
+
 ## Frontmatter
 
 Toda nota empieza con este bloque. `update_note` lo reescribe conservando
@@ -43,6 +82,7 @@ pinned: false
 | `tags` | Lista plana. Minúsculas, una palabra, sin `#`. |
 | `status` | `none`, `active`, `onHold`, `completed`, `dropped`. Es el flujo de trabajo, no una etiqueta. |
 | `pinned` | `true` la fija arriba de la lista. |
+| `id` | El identificador estable de la nota, del que sale su referencia `note:<id>`. Lo pone el panel o `create_note`; no lo escribas ni lo cambies tú. |
 
 **Estado y etiqueta no son lo mismo.** El estado dice en qué punto está el
 trabajo; la etiqueta dice de qué trata. Una nota tiene un estado y las
@@ -55,11 +95,11 @@ los metadatos ya parseados y escribe el frontmatter correcto.
 
 | Para | Herramienta |
 |---|---|
-| Buscar | `list_notes(query)` |
-| Leer una nota entera | `read_note(path)` |
+| Buscar entre las notas que tienes | `list_notes(query)` |
+| Leer una nota entera | `read_note(ref)` |
 | Crear | `create_note(title, notebook, tags, body, status, template)` |
-| Editar o cambiar estado/etiquetas | `update_note(path, ...)` |
-| Borrar | `trash_note(path)` — mueve a `.trash/`, no borra |
+| Editar o cambiar estado/etiquetas | `update_note(ref, ...)` |
+| Borrar | `trash_note(ref)` — mueve a `.trash/`, no borra |
 | Explorar | `list_tags()`, `list_notebooks()`, `list_templates()` |
 
 ### El lenguaje de búsqueda
@@ -100,5 +140,7 @@ Un término sin cualificador busca en el título y en el cuerpo.
   quiera.
 - **No toques `~/notes`.** Es otro directorio, con material de trabajo, y está
   fuera de los límites. El vault de estas notas es `~/notes-ui`.
+- **No leas el vault con herramientas de archivo.** Todo pasa por el MCP; es
+  lo que respeta el permiso nota a nota.
 - Si una nota pasa de ~300 líneas, propón partirla (hay una skill
   `split-long-note` para el caso).

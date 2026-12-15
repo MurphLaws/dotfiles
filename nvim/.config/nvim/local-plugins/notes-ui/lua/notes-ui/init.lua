@@ -47,6 +47,7 @@ local S = {
   agents_open = true, -- the agent activity section at the bottom of the sidebar
   geo = nil,
   saved_guicursor = nil,
+  trail = nil, -- { idx = <row left behind>, step = 1..theme.TRAIL_STEPS }
 }
 
 local PANES = { "sidebar", "list", "body" }
@@ -55,6 +56,87 @@ local PANES = { "sidebar", "list", "body" }
 
 local function is_open()
   return S.wins.frame and vim.api.nvim_win_is_valid(S.wins.frame)
+end
+
+-- Every animation here is the same loop: `steps` frames of 16 ms, an ease-out
+-- curve, and one guarded close. Returning false from `frame` ends it early,
+-- which is how a window closing mid-flight stops its own animation.
+--
+-- The timer is closed exactly once: with `schedule_wrap` several callbacks can
+-- still be queued after the window is already gone.
+local function animate(steps, delay, frame)
+  local step = 0
+  local timer = assert(vim.uv.new_timer())
+  local function stop()
+    if not timer:is_closing() then
+      timer:stop()
+      timer:close()
+    end
+  end
+  timer:start(delay, 16, vim.schedule_wrap(function()
+    step = step + 1
+    -- Ease-out cubic: most of the distance in the first frames, then it
+    -- settles. Linear motion is what makes an animation look cheap.
+    local t = math.min(1, step / steps)
+    if frame(1 - (1 - t) ^ 3, step) == false or step >= steps then
+      stop()
+    end
+  end))
+  return stop
+end
+
+M._animate = animate
+
+-- Fade a float in from transparent. Used by the panes and by the help panel.
+local function fade(win, delay, steps)
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    return
+  end
+  vim.wo[win].winblend = 100
+  animate(steps or 7, delay, function(t)
+    if not vim.api.nvim_win_is_valid(win) then
+      return false
+    end
+    vim.wo[win].winblend = math.floor(100 * (1 - t))
+  end)
+end
+
+M._fade = fade
+
+-- Fade a float out and close it when it is gone. Closing a menu instantly is
+-- what makes a nice one feel abrupt.
+local function fade_out(win, done)
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    return
+  end
+  animate(5, 0, function(t)
+    if not vim.api.nvim_win_is_valid(win) then
+      return false
+    end
+    vim.wo[win].winblend = math.floor(100 * t)
+    if t >= 1 then
+      pcall(vim.api.nvim_win_close, win, true)
+      if done then
+        done()
+      end
+    end
+  end)
+end
+
+-- Raise a float into place: it starts `lift` rows lower and eases up while it
+-- fades in. Position only, so nothing reflows mid-flight.
+local function rise(win, lift)
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    return
+  end
+  local base = vim.api.nvim_win_get_config(win)
+  animate(10, 0, function(t)
+    if not vim.api.nvim_win_is_valid(win) then
+      return false
+    end
+    local cfg = vim.tbl_extend("force", base, { row = base.row + math.floor(lift * (1 - t) + 0.5) })
+    pcall(vim.api.nvim_win_set_config, win, cfg)
+  end)
 end
 
 local function set_lines(buf, lines)
@@ -156,13 +238,20 @@ local function sidebar_model()
   for _, tag in ipairs(data.tags) do
     row(("  %s %s"):format(icons.dot, tag), {
       icon = 2,
-      icon_hl = theme.tag_hl(tag),
+      icon_hl = theme.tag_hl(tag, true),
+      text_hl = theme.tag_hl(tag, true),
       count = data.count({ kind = "tag", value = tag }),
       filter = { kind = "tag", value = tag },
     })
   end
 
   row("")
+  row(("  %s Shared with agents"):format(icons.unlocked), {
+    icon = 2,
+    icon_hl = "NotesShared",
+    count = data.count({ kind = "agent" }),
+    filter = { kind = "agent" },
+  })
   row(("  %s Trash"):format(icons.trash), { icon = 2, filter = { kind = "trash" } })
 
   -- Agent activity, docked at the bottom of the sidebar the way Inkdrop does
@@ -285,7 +374,13 @@ local function render_sidebar()
       local icon = r.text:sub(r.opts.icon + 1):match("^%S*") or ""
       local icon_len = #icon
       hl(buf, line, r.opts.icon, icon_len, r.opts.icon_hl or (sel and "NotesIconActive" or "NotesIcon"))
-      hl(buf, line, r.opts.icon + icon_len, #r.text - r.opts.icon - icon_len, sel and "NotesSelText" or "NotesItem")
+      hl(
+        buf,
+        line,
+        r.opts.icon + icon_len,
+        #r.text - r.opts.icon - icon_len,
+        sel and "NotesSelText" or r.opts.text_hl or "NotesItem"
+      )
       if r.opts.count then
         right_text(buf, line, tostring(r.opts.count), sel and "NotesSelDim" or "NotesCount")
       end
@@ -308,6 +403,11 @@ local function list_header_text()
     return data.status_of(f.value).label
   elseif f.kind == "tag" then
     return "#" .. f.value
+  elseif f.kind == "query" then
+    return "/" .. f.value
+  end
+  if f.kind == "agent" then
+    return "Shared with agents"
   end
   return f.kind == "templates" and "Templates" or "Trash"
 end
@@ -323,6 +423,8 @@ local function render_list()
   S.notes = data.list(S.filter)
   S.note_idx = math.max(1, math.min(S.note_idx, #S.notes))
 
+  -- Las concesiones se leen una vez por repintado, no una por nota.
+  local grants = data.grants()
   local width = M.config.list_width
   local lines = { "", "  " .. list_header_text(), "" }
   local header_count = #lines
@@ -332,12 +434,17 @@ local function render_list()
     local start = #lines
     local pin = note.pinned and ("  " .. icons.pin) or ""
     local unread = note.unread and (" " .. icons.dot) or ""
+    -- An open padlock marks the notes an agent is allowed to read and write.
+    -- Its absence is the default: a note is private until you grant access.
+    local shared = grants and data.holder(note, grants) and ("  " .. icons.unlocked) or ""
     local book = note.notebook ~= "" and note.notebook:match("[^/]+$") or ""
-    table.insert(lines, ("  %s %s%s%s"):format(st_icon(note), book, unread, pin))
+    table.insert(lines, ("  %s %s%s%s%s"):format(st_icon(note), book, unread, shared, pin))
     table.insert(lines, "  " .. truncate(note.title, width - 4))
+    -- Tags render as chips — a space either side plus the tag's own
+    -- background — so they stand out in a list that is otherwise grey text.
     local tags = {}
     for _, t in ipairs(note.tags) do
-      table.insert(tags, icons.dot .. t)
+      table.insert(tags, " " .. t .. " ")
     end
     table.insert(lines, ("  %s   %s"):format(note.date, table.concat(tags, " ")))
     table.insert(lines, "")
@@ -362,6 +469,19 @@ local function render_list()
   for i, b in ipairs(blocks) do
     local sel = i == S.note_idx
     local note = b.note
+    -- The row the selection just left, drawn one shade weaker per frame.
+    if S.trail and S.trail.idx == i and not sel then
+      for l = b.from, b.to do
+        vim.api.nvim_buf_set_extmark(buf, ns, l, 0, {
+          line_hl_group = "NotesTrail" .. S.trail.step,
+        })
+      end
+      vim.api.nvim_buf_set_extmark(buf, ns, b.from, 0, {
+        virt_text = { { "\xe2\x96\x8e", "NotesTrailBar" .. S.trail.step } },
+        virt_text_pos = "overlay",
+        virt_text_win_col = 0,
+      })
+    end
     hl(buf, b.from, 0, #lines[b.from + 1], sel and "NotesSelDim" or "NotesItemDim")
     local st = data.status_of(note.status)
     if st then
@@ -376,6 +496,12 @@ local function render_list()
         hl(buf, b.from, col - 1, #icons.dot, "NotesUnread")
       end
     end
+    if data.holder(note, grants) then
+      local col = lines[b.from + 1]:find(icons.unlocked, 1, true)
+      if col then
+        hl(buf, b.from, col - 1, #icons.unlocked, "NotesShared")
+      end
+    end
     hl(buf, b.from + 1, 0, #lines[b.from + 2], sel and "NotesSelText" or "NotesItem")
 
     -- Date in grey, every tag in its own color.
@@ -383,10 +509,11 @@ local function render_list()
     hl(buf, b.from + 2, 0, #note.date + 2, sel and "NotesSelDim" or "NotesItemDim")
     local search_from = #note.date + 2
     for _, t in ipairs(note.tags) do
-      local col = meta:find(icons.dot .. t, search_from, true)
+      local chip = " " .. t .. " "
+      local col = meta:find(chip, search_from, true)
       if col then
-        hl(buf, b.from + 2, col - 1, #(icons.dot .. t), theme.tag_hl(t))
-        search_from = col + #t
+        hl(buf, b.from + 2, col - 1, #chip, theme.tag_hl(t))
+        search_from = col + #chip - 1
       end
     end
 
@@ -425,7 +552,15 @@ local function render_header()
     st and st.label or "No status"
   )
   for _, t in ipairs(note.tags) do
-    meta = meta .. "#" .. t .. " "
+    meta = meta .. " " .. t .. "  "
+  end
+
+  local holder = data.holder(note)
+  if holder then
+    meta = meta
+      .. "   "
+      .. icons.unlocked
+      .. (holder == "pending" and " shared — waiting for an agent" or (" held by " .. holder))
   end
 
   local width = vim.api.nvim_win_get_width(S.wins.header)
@@ -440,10 +575,19 @@ local function render_header()
       hl(buf, 1, col - 1, #st.icon + #st.label + 1, st.hl)
     end
   end
+  local at = 1
   for _, t in ipairs(note.tags) do
-    local col = meta:find("#" .. t, 1, true)
+    local chip = " " .. t .. " "
+    local col = meta:find(chip, at, true)
     if col then
-      hl(buf, 1, col - 1, #t + 1, theme.tag_hl(t))
+      hl(buf, 1, col - 1, #chip, theme.tag_hl(t))
+      at = col + #chip - 1
+    end
+  end
+  if holder then
+    local col = meta:find(icons.unlocked, 1, true)
+    if col then
+      hl(buf, 1, col - 1, #meta - col + 1, "NotesShared")
     end
   end
   hl(buf, 2, 0, #("─") * width, "NotesDivider")
@@ -680,6 +824,29 @@ local function snap_list()
   pcall(vim.api.nvim_win_set_cursor, S.wins.list, { 3 + (S.note_idx - 1) * 4 + 1, 0 })
 end
 
+-- The row the selection just left keeps a ghost of it for three frames. It
+-- costs three repaints of the list, which is cheaper than it sounds and is
+-- what makes j and k feel like movement instead of a cut.
+local trail_timer = nil
+
+local function leave_trail(from)
+  if not M.config.animate or from == S.note_idx then
+    return
+  end
+  if trail_timer then
+    trail_timer()
+  end
+  S.trail = { idx = from, step = 1 }
+  trail_timer = animate(theme.TRAIL_STEPS, 28, function(_, step)
+    if not is_open() then
+      S.trail = nil
+      return false
+    end
+    S.trail = step < theme.TRAIL_STEPS and { idx = from, step = step + 1 } or nil
+    render_list()
+  end)
+end
+
 -- Move the selection by items, not by lines: a note takes four lines and the
 -- sidebar entries are separated by blank rows.
 local function move_list(delta)
@@ -688,7 +855,9 @@ local function move_list(delta)
   end
   local idx = math.max(1, math.min(#S.notes, S.note_idx + delta))
   if idx ~= S.note_idx then
+    local from = S.note_idx
     S.note_idx = idx
+    leave_trail(from)
     render_list()
     show_note()
   end
@@ -777,6 +946,210 @@ local function map(buf, lhs, fn, desc)
   vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, desc = desc })
 end
 
+-- ───────────────────────────────────────────────────────────────── commands
+
+-- One table drives both the keymaps and the help panel, so the two cannot
+-- drift apart.
+local COMMANDS = {
+  {
+    group = "Move",
+    items = {
+      { "j  k", "Previous / next note" },
+      { "gg  G", "First / last note" },
+      { "⇥  ⇧⇥", "Next / previous pane" },
+      { "⏎", "Edit the note" },
+      { "⎋", "Back to the list" },
+      { "^h  ^l", "Pane left / right" },
+    },
+  },
+  {
+    group = "Filter",
+    items = {
+      { "t", "Filter by tag" },
+      { "b", "Filter by notebook" },
+      { "/", "Filter by query (tag: book: status: title:)" },
+      { "a", "Show or hide agent activity" },
+    },
+  },
+  {
+    group = "Notes",
+    items = {
+      { "n", "New note" },
+      { "T", "Edit the note's tags" },
+      { "r", "Rename the title" },
+      { "m", "Move to another notebook" },
+      { "p", "Pin or unpin" },
+      { "s", "Cycle status" },
+      { "d", "Trash (nothing is deleted: moves to .trash/)" },
+      { "y", "Copy the note reference — hands it to one agent" },
+      { "x", "Take it back from the agent holding it" },
+    },
+  },
+  {
+    group = "Other",
+    items = {
+      { "R", "Reload from disk" },
+      { "?", "This help" },
+      { "q", "Close" },
+    },
+  },
+}
+
+-- Help panel: a float above everything else, built from the same table that
+-- defines the keymaps. Closes with ?, q or Esc.
+local function toggle_help()
+  if S.wins.help and vim.api.nvim_win_is_valid(S.wins.help) then
+    local win = S.wins.help
+    S.wins.help = nil
+    -- Focus goes back first: the window is still on screen while it fades,
+    -- and the WinLeave guard must not read that as leaving the app.
+    focus(S.focus)
+    if M.config.animate then
+      fade_out(win)
+    else
+      vim.api.nvim_win_close(win, true)
+    end
+    return
+  end
+
+  -- Each group becomes a block of lines plus the highlight spans for its keys,
+  -- so the blocks can be laid out in one column or two without rebuilding them.
+  local function build(section)
+    local block = { lines = { "  " .. section.group:upper() }, keys = {}, width = 0 }
+    block.heading = true
+    for _, item in ipairs(section.items) do
+      local key, desc = item[1], item[2]
+      -- Pad by display width, not bytes: ⇥, ⏎ and ⎋ are multi-byte and a
+      -- %-8s would knock the column out of line.
+      local text = "   " .. key .. (" "):rep(math.max(0, 9 - vim.fn.strdisplaywidth(key))) .. " " .. desc
+      table.insert(block.lines, text)
+      table.insert(block.keys, { row = #block.lines - 1, from = 3, len = #key })
+      block.width = math.max(block.width, vim.fn.strdisplaywidth(text))
+    end
+    block.width = math.max(block.width, vim.fn.strdisplaywidth(block.lines[1]))
+    return block
+  end
+
+  local blocks = vim.tbl_map(build, COMMANDS)
+  local tall = 0
+  for i, b in ipairs(blocks) do
+    tall = tall + #b.lines + (i > 1 and 1 or 0)
+  end
+
+  local g = S.geo or geometry()
+  local avail = g.frame.height - 6
+
+  -- Two columns when a single one would be clipped. The split point is the
+  -- one that leaves the two columns closest in height.
+  local columns = { blocks }
+  if tall > avail and #blocks > 1 then
+    local best, best_diff = 1, math.huge
+    for split = 1, #blocks - 1 do
+      local a, b = 0, 0
+      for i, blk in ipairs(blocks) do
+        local h = #blk.lines + 1
+        if i <= split then
+          a = a + h
+        else
+          b = b + h
+        end
+      end
+      if math.abs(a - b) < best_diff then
+        best, best_diff = split, math.abs(a - b)
+      end
+    end
+    columns = { vim.list_slice(blocks, 1, best), vim.list_slice(blocks, best + 1, #blocks) }
+  end
+
+  -- Render column by column into a grid of lines, remembering where each key
+  -- landed so the highlights can be applied afterwards.
+  -- `lines` is filled out of order and the blank rows between groups are
+  -- never assigned, so the tallest row has to be tracked by hand: a table
+  -- with holes has no usable length, and nvim_buf_set_lines rejects a nil.
+  local lines, marks, offset, bottom = {}, {}, 0, 0
+  for ci, column in ipairs(columns) do
+    local col_width = 0
+    for _, b in ipairs(column) do
+      col_width = math.max(col_width, b.width)
+    end
+    local row = 0
+    for bi, b in ipairs(column) do
+      if bi > 1 then
+        row = row + 1
+      end
+      for li, text in ipairs(b.lines) do
+        local at = row + li - 1
+        bottom = math.max(bottom, at + 1)
+        lines[at + 1] = lines[at + 1] or ""
+        local pad = offset - vim.fn.strdisplaywidth(lines[at + 1])
+        lines[at + 1] = lines[at + 1] .. (" "):rep(math.max(0, pad)) .. text
+        local group = (li == 1) and "NotesHelpGroup" or "NotesHelpText"
+        table.insert(marks, { at, #lines[at + 1] - #text, #text, group })
+      end
+      for _, k in ipairs(b.keys) do
+        local at = row + k.row
+        local prefix = #lines[at + 1] - 0
+        table.insert(marks, { at, nil, nil, "NotesHelpKey", block = b, key = k, column = ci })
+      end
+      row = row + #b.lines
+    end
+    offset = offset + col_width + 4
+  end
+
+  for i = 1, bottom do
+    lines[i] = lines[i] or ""
+  end
+
+  -- Key spans are resolved by searching the rendered text, which is simpler
+  -- and sturdier than threading column offsets through the layout.
+  local buf = scratch("help")
+  set_lines(buf, lines)
+  for _, m in ipairs(marks) do
+    if m[4] ~= "NotesHelpKey" then
+      hl(buf, m[1], m[2], m[3], m[4])
+    end
+  end
+  for _, section in ipairs(COMMANDS) do
+    for _, item in ipairs(section.items) do
+      local key = item[1]
+      for row, text in ipairs(lines) do
+        local at = text:find("   " .. key .. " ", 1, true)
+        if at then
+          hl(buf, row - 1, at + 2, #key, "NotesHelpKey")
+        end
+      end
+    end
+  end
+
+  local width, height = 0, bottom
+  for _, l in ipairs(lines) do
+    width = math.max(width, vim.fn.strdisplaywidth(l))
+  end
+  local w = math.min(width + 4, g.frame.width - 6)
+  local h = math.min(height, avail)
+  S.wins.help = vim.api.nvim_open_win(buf, true, {
+    relative = "editor",
+    row = g.frame.row + math.floor((g.frame.height - h) / 2),
+    col = g.frame.col + math.floor((g.frame.width - w) / 2),
+    width = w,
+    height = h,
+    style = "minimal",
+    border = "rounded",
+    title = ("  %s  Commands "):format(icons.app),
+    title_pos = "center",
+    zindex = 60,
+  })
+  vim.wo[S.wins.help].winhighlight =
+    "NormalFloat:Normal,FloatBorder:NotesBorderFocus,FloatTitle:NotesFrameTitle"
+  if M.config.animate then
+    rise(S.wins.help, 2)
+    fade(S.wins.help, 0, 6)
+  end
+  for _, key in ipairs({ "?", "q", "<Esc>" }) do
+    map(buf, key, toggle_help, "Close help")
+  end
+end
+
 local function setup_keymaps()
   for _, pane in ipairs(PANES) do
     local buf = S.bufs[pane]
@@ -825,6 +1198,187 @@ local function setup_keymaps()
       render_sidebar()
     end, "Toggle agent activity")
   end
+
+  -- ── Help, from any pane ─────────────────────────────────────────────────
+  for _, pane in ipairs(PANES) do
+    map(S.bufs[pane], "?", toggle_help, "Commands")
+  end
+
+  -- ── Filters ─────────────────────────────────────────────────────────────
+  local function pick(items, prompt, on_choice)
+    if #items == 0 then
+      return vim.notify("Nothing to pick yet", vim.log.levels.INFO)
+    end
+    vim.ui.select(items, { prompt = prompt }, function(choice)
+      if choice then
+        on_choice(choice)
+      end
+    end)
+  end
+
+  local function apply_filter(filter)
+    S.filter = filter
+    S.note_idx = 1
+    -- The sidebar selection follows the filter when a row represents it; for
+    -- a typed query there is no such row, so it stays where it was.
+    for i, item in ipairs(S.sidebar_items) do
+      if vim.deep_equal(item.filter, filter) then
+        S.sidebar_idx = i
+        break
+      end
+    end
+    render_sidebar()
+    render_list()
+    show_note()
+    focus("list")
+  end
+
+  local function filter_by_tag()
+    local counts = data.tag_counts()
+    local tags = {}
+    for tag, n in pairs(counts) do
+      table.insert(tags, ("%s  (%d)"):format(tag, n))
+    end
+    table.sort(tags)
+    pick(tags, "Tag:", function(choice)
+      apply_filter({ kind = "tag", value = choice:match("^(.-)%s%s") })
+    end)
+  end
+
+  local function filter_by_notebook()
+    local books = { "All Notes" }
+    for _, nb in ipairs(data.notebooks) do
+      table.insert(books, nb.name)
+    end
+    pick(books, "Notebook:", function(choice)
+      apply_filter(choice == "All Notes" and { kind = "all" } or { kind = "notebook", value = choice })
+    end)
+  end
+
+  local function filter_by_query()
+    vim.ui.input({ prompt = "Filter: " }, function(query)
+      if query and vim.trim(query) ~= "" then
+        apply_filter({ kind = "query", value = vim.trim(query) })
+      elseif query then
+        apply_filter({ kind = "all" })
+      end
+    end)
+  end
+
+  -- ── Note actions ────────────────────────────────────────────────────────
+  local function edit_tags()
+    local note = current_note()
+    if not note then
+      return
+    end
+    vim.ui.input({ prompt = "Tags: ", default = table.concat(note.tags, ", ") }, function(input)
+      if not input then
+        return
+      end
+      local tags = {}
+      for tag in input:gmatch("[^,]+") do
+        tag = vim.trim(tag)
+        if tag ~= "" then
+          table.insert(tags, tag)
+        end
+      end
+      data.set_tags(note, tags)
+      rerender_keeping(note.id)
+    end)
+  end
+
+  local function rename_note()
+    local note = current_note()
+    if not note then
+      return
+    end
+    vim.ui.input({ prompt = "Title: ", default = note.title }, function(title)
+      if title and vim.trim(title) ~= "" then
+        data.rename(note, vim.trim(title))
+        rerender_keeping(note.id)
+      end
+    end)
+  end
+
+  local function move_note()
+    local note = current_note()
+    if not note then
+      return
+    end
+    local books = { "(root)" }
+    for _, nb in ipairs(data.notebooks) do
+      table.insert(books, nb.name)
+    end
+    pick(books, "Move to:", function(choice)
+      data.move(note, choice == "(root)" and "" or choice)
+      data.load()
+      rerender_keeping(note.id)
+    end)
+  end
+
+  local function trash_note()
+    local note = current_note()
+    if not note then
+      return
+    end
+    vim.ui.select({ "No", "Yes" }, { prompt = ("Trash \"%s\"?"):format(note.title) }, function(answer)
+      if answer == "Yes" then
+        data.trash(note)
+        render_sidebar()
+        render_list()
+        show_note()
+      end
+    end)
+  end
+
+  for _, buf in ipairs({ S.bufs.sidebar, S.bufs.list }) do
+    map(buf, "t", filter_by_tag, "Filter by tag")
+    map(buf, "b", filter_by_notebook, "Filter by notebook")
+    map(buf, "/", filter_by_query, "Filter by query")
+  end
+  map(S.bufs.list, "T", edit_tags, "Edit tags")
+  map(S.bufs.list, "r", rename_note, "Rename the title")
+  map(S.bufs.list, "m", move_note, "Move to another notebook")
+  map(S.bufs.list, "d", trash_note, "Trash the note")
+  -- Handing a note to an agent: `y` copies its reference, and that reference
+  -- is the grant. Whichever client presents it first claims the note; the
+  -- others are refused, so a note given to Copilot stays invisible to Claude.
+  map(S.bufs.list, "y", function()
+    local note = current_note()
+    if not note then
+      return
+    end
+    local ref = data.share(note)
+    vim.fn.setreg("+", ref)
+    vim.notify(
+      ("Copied %s — the first agent you paste it to gets this note"):format(ref),
+      vim.log.levels.WARN
+    )
+    rerender_keeping(note.id)
+  end, "Copy the note reference (hands it to one agent)")
+
+  map(S.bufs.list, "x", function()
+    local note = current_note()
+    if not note then
+      return
+    end
+    local holder = data.holder(note)
+    if not holder then
+      return vim.notify("No agent holds this note", vim.log.levels.INFO)
+    end
+    data.revoke(note)
+    vim.notify(
+      ("Taken back from %s: %s"):format(holder == "pending" and "whoever claimed it" or holder, note.title),
+      vim.log.levels.INFO
+    )
+    rerender_keeping(note.id)
+  end, "Take the note back from the agent holding it")
+  map(S.bufs.list, "gg", function()
+    move_list(-#S.notes)
+  end, "First note")
+  map(S.bufs.list, "G", function()
+    move_list(#S.notes)
+  end, "Last note")
 
   map(S.bufs.sidebar, "q", M.close, "Close notes")
   map(S.bufs.sidebar, "<CR>", function()
@@ -919,6 +1473,13 @@ local function setup_autocmds()
             return
           end
         end
+        -- A float on top is a picker, a prompt or the help panel — part of
+        -- the app's own flow. Only a move to a real window means the user
+        -- left, and that is what closes it.
+        local ok, config = pcall(vim.api.nvim_win_get_config, cur)
+        if ok and config.relative ~= "" then
+          return
+        end
         M.close()
       end)
     end,
@@ -977,38 +1538,38 @@ end
 
 -- ---------------------------------------------------------------- animation
 
--- Staggered fade-in: each pane goes from winblend 100 to 0 in five steps. It
--- is the only animation; with the dividers and the frame that is enough for
--- the opening to read as a window appearing rather than a jump cut.
+-- The opening: the whole window rises three rows into place while its panes
+-- fade in one after another.
 --
--- The timer is closed exactly once: with `schedule_wrap` several callbacks can
--- still be queued after the window is gone.
-local function fade(win, delay)
-  if not (win and vim.api.nvim_win_is_valid(win)) then
+-- Only the position moves, never the size. The body wraps, so animating the
+-- width would reflow the text on every frame and read as a glitch.
+local function slide_in(lift)
+  local g = S.geo
+  if not g then
     return
   end
-  vim.wo[win].winblend = 100
-  local step = 0
-  local timer = assert(vim.uv.new_timer())
-  local function stop()
-    if not timer:is_closing() then
-      timer:stop()
-      timer:close()
+  animate(10, 0, function(t)
+    if not is_open() then
+      return false
     end
-  end
-  timer:start(delay, 16, vim.schedule_wrap(function()
-    step = step + 1
-    if not vim.api.nvim_win_is_valid(win) then
-      return stop()
+    local dy = math.floor(lift * (1 - t) + 0.5)
+    for pane, geo in pairs(g) do
+      local win = S.wins[pane]
+      if win and vim.api.nvim_win_is_valid(win) then
+        pcall(vim.api.nvim_win_set_config, win, {
+          relative = "editor",
+          row = geo.row + dy,
+          col = geo.col,
+          width = geo.width,
+          height = geo.height,
+        })
+      end
     end
-    vim.wo[win].winblend = math.max(0, 100 - step * 20)
-    if step >= 5 then
-      stop()
-    end
-  end))
+  end)
 end
 
 local function fade_in()
+  slide_in(3)
   for _, entry in ipairs({ { "frame", 0 }, { "sidebar", 30 }, { "list", 55 }, { "header", 75 }, { "body", 75 } }) do
     fade(S.wins[entry[1]], entry[2])
   end
@@ -1080,8 +1641,8 @@ function M.open()
     border = "rounded",
     title = (" %s  Notes "):format(icons.app),
     title_pos = "center",
-    footer = "  j k  move    ⏎  open    n  new    p  pin    s  status    R  reload    q  close  ",
-    footer_pos = "center",
+    footer = "  ?  commands  ",
+    footer_pos = "right",
     zindex = 30,
     focusable = false,
   })
@@ -1132,8 +1693,18 @@ function M.toggle()
   end
 end
 
+--- @param opts table|nil
+---   dir       ruta del vault (por defecto ~/notes-ui)
+---   width     ancho máximo de la ventana
+---   height    alto máximo
+---   animate   fundido de entrada
 function M.setup(opts)
-  M.config = vim.tbl_extend("force", M.config, opts or {})
+  opts = opts or {}
+  if opts.dir then
+    data.config.dir = vim.fn.expand(opts.dir)
+    opts = vim.tbl_extend("force", opts, { dir = nil })
+  end
+  M.config = vim.tbl_extend("force", M.config, opts)
 end
 
 vim.api.nvim_create_user_command("Notes", M.toggle, { desc = "Notes (three-pane mockup)" })
