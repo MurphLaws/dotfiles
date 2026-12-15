@@ -15,7 +15,7 @@ vim.api.nvim_set_hl(0, "CriticAdd", { fg = "#a6da95", bg = "#1e3a2a" })
 vim.api.nvim_set_hl(0, "CriticDel", { fg = "#ed8796", strikethrough = true })
 vim.api.nvim_set_hl(0, "CriticSub", { fg = "#91d7e3", bg = "#1e3040" })
 
--- Numeración jerárquica (1.1., 2.3.4): resaltado compartido con norg en
+-- Numeración jerárquica (1.1., 2.3.4): resaltado definido en
 -- lua/illico/numlist.lua. El nivel 1 (`1.`) ya lo pinta tree-sitter en
 -- markdown, por eso se engancha desde el nivel 2.
 require("illico.numlist").attach(2)

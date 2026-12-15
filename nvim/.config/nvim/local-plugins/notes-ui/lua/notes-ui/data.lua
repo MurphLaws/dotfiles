@@ -1,0 +1,381 @@
+-- The data layer: plain markdown files on disk.
+--
+-- Notebooks are directories, tags and status live in YAML frontmatter, and a
+-- note is just a file. Nothing is stored anywhere else, so every other tool
+-- you own — ripgrep, git, Claude Code — sees the same notes this UI does.
+--
+--   ~/notes-ui/
+--     some-note.md            -- no notebook
+--     travel/trip-plan.md     -- notebook "travel"
+--     travel/maps/places.md   -- notebook "travel/maps", shown nested
+--     templates/bug-fix.md    -- the Templates section
+--
+-- Frontmatter of a note created here:
+--
+--   ---
+--   title: Build a habit tracker
+--   tags: []
+--   status: none
+--   ---
+--
+-- Existing frontmatter is never rewritten wholesale: saving only touches the
+-- `status` and `pinned` lines, which are the only fields this UI mutates.
+-- Everything else in the block (id, aliases, tags, whatever you keep there)
+-- is written back verbatim.
+
+local M = {}
+
+-- The notes directory is a dedicated one on purpose. Pointing this at an
+-- existing vault means every note in it becomes editable (and auto-saved)
+-- from the panel, which is not something a plugin should decide for you.
+-- Change it in the lazy spec, deliberately.
+M.config = {
+  dir = vim.fn.expand("~/notes-ui"),
+  templates_dir = "templates", -- relative to dir; shown as the Templates section
+  ignore = { "%.git", "%.trash", "node_modules" },
+}
+
+M.notes = {}
+M.notebooks = {}
+M.tags = {}
+M.agents = {}
+
+-- The four statuses are fixed: they are the workflow, not user data.
+M.statuses = {
+  { key = "active", label = "Active", icon = nil, hl = "NotesStatusActive" },
+  { key = "onHold", label = "On Hold", icon = nil, hl = "NotesStatusOnHold" },
+  { key = "completed", label = "Completed", icon = nil, hl = "NotesStatusCompleted" },
+  { key = "dropped", label = "Dropped", icon = nil, hl = "NotesStatusDropped" },
+}
+
+do -- icons are injected here so this file stays free of glyphs
+  local icons = require("notes-ui.icons")
+  local by_key = { active = icons.active, onHold = icons.on_hold, completed = icons.completed, dropped = icons.dropped }
+  for _, st in ipairs(M.statuses) do
+    st.icon = by_key[st.key]
+  end
+end
+
+-- --------------------------------------------------------------- frontmatter
+
+-- Returns the frontmatter lines (without the --- fences), the body lines, and
+-- a table of the scalar fields we care about.
+local function split_note(lines)
+  local front, body, fields = {}, lines, {}
+  if lines[1] == "---" then
+    for i = 2, #lines do
+      if lines[i] == "---" then
+        front = vim.list_slice(lines, 2, i - 1)
+        body = vim.list_slice(lines, i + 1, #lines)
+        break
+      end
+    end
+  end
+
+  local in_tags = false
+  for _, line in ipairs(front) do
+    local key, value = line:match("^(%w[%w_-]*):%s*(.*)$")
+    if key then
+      in_tags = false
+      if key == "title" then
+        fields.title = value:gsub('^"(.*)"$', "%1")
+      elseif key == "status" then
+        fields.status = value
+      elseif key == "pinned" then
+        fields.pinned = value == "true"
+      elseif key == "tags" then
+        fields.tags = {}
+        local inline = value:match("^%[(.*)%]$")
+        if inline then
+          for tag in inline:gmatch("[^,%s][^,]*") do
+            table.insert(fields.tags, vim.trim(tag))
+          end
+        else
+          in_tags = true -- block style: the "- tag" lines follow
+        end
+      end
+    elseif in_tags then
+      local tag = line:match("^%s*%-%s*(.+)$")
+      if tag then
+        table.insert(fields.tags, vim.trim(tag))
+      end
+    end
+  end
+
+  -- Drop the blank lines the fence leaves behind.
+  while body[1] == "" do
+    table.remove(body, 1)
+  end
+  return front, body, fields
+end
+
+-- Replaces `key` in the frontmatter lines, appending it when missing.
+local function set_front(front, key, value)
+  for i, line in ipairs(front) do
+    if line:match("^" .. key .. ":") then
+      front[i] = key .. ": " .. value
+      return
+    end
+  end
+  table.insert(front, key .. ": " .. value)
+end
+
+-- ---------------------------------------------------------------- reading
+
+local function ignored(name)
+  for _, pattern in ipairs(M.config.ignore) do
+    if name:match("^" .. pattern .. "$") then
+      return true
+    end
+  end
+  return name:sub(1, 1) == "."
+end
+
+local function relative_age(mtime)
+  local days = math.floor((os.time() - mtime) / 86400)
+  if days <= 0 then
+    return "today"
+  elseif days == 1 then
+    return "yesterday"
+  elseif days < 7 then
+    return days .. " days ago"
+  elseif days < 30 then
+    local weeks = math.floor(days / 7)
+    return weeks == 1 and "1 week ago" or weeks .. " weeks ago"
+  elseif days < 365 then
+    local months = math.floor(days / 30)
+    return months == 1 and "1 month ago" or months .. " months ago"
+  end
+  return math.floor(days / 365) .. "y ago"
+end
+
+local function humanize(filename)
+  return (filename:gsub("[-_]", " "):gsub("^%l", string.upper))
+end
+
+local function read_note(path, notebook)
+  local ok, lines = pcall(vim.fn.readfile, path)
+  if not ok then
+    return nil
+  end
+  local front, body, fields = split_note(lines)
+  local stat = vim.uv.fs_stat(path) or { mtime = { sec = os.time() } }
+
+  local title = fields.title
+  if not title then
+    for _, line in ipairs(body) do
+      title = line:match("^#%s+(.+)$")
+      if title then
+        break
+      end
+    end
+  end
+
+  return {
+    path = path,
+    id = path,
+    title = title or humanize(vim.fn.fnamemodify(path, ":t:r")),
+    notebook = notebook,
+    tags = fields.tags or {},
+    status = fields.status or "none",
+    pinned = fields.pinned or false,
+    unread = false,
+    mtime = stat.mtime.sec,
+    date = relative_age(stat.mtime.sec),
+    front = front,
+    body = #body > 0 and body or { "" },
+  }
+end
+
+-- Walks the notes directory once and rebuilds notes, notebooks and tags.
+function M.load()
+  M.notes, M.notebooks, M.tags = {}, {}, {}
+  local root = M.config.dir
+  if vim.fn.isdirectory(root) == 0 then
+    return
+  end
+
+  local tag_set, templates = {}, {}
+
+  local function walk(dir, relative, depth)
+    local entries = vim.fn.readdir(dir) or {}
+    table.sort(entries)
+    for _, name in ipairs(entries) do
+      local path = dir .. "/" .. name
+      if vim.fn.isdirectory(path) == 1 then
+        if not ignored(name) then
+          local rel = relative == "" and name or (relative .. "/" .. name)
+          if rel ~= M.config.templates_dir then
+            table.insert(M.notebooks, { name = rel, label = name, depth = depth })
+          end
+          walk(path, rel, depth + 1)
+        end
+      elseif name:match("%.md$") and not ignored(name) then
+        local note = read_note(path, relative)
+        if note then
+          if relative == M.config.templates_dir then
+            table.insert(templates, note)
+          else
+            table.insert(M.notes, note)
+            for _, tag in ipairs(note.tags) do
+              tag_set[tag] = true
+            end
+          end
+        end
+      end
+    end
+  end
+
+  walk(root, "", 0)
+  M.templates = templates
+
+  table.sort(M.notes, function(a, b)
+    return a.mtime > b.mtime
+  end)
+  for tag in pairs(tag_set) do
+    table.insert(M.tags, tag)
+  end
+  table.sort(M.tags)
+end
+
+-- Re-reads a single file after something outside the UI touched it, and
+-- returns the refreshed note (nil if the file is gone, in which case the note
+-- is dropped from the list).
+function M.reload_note(path)
+  local relative = path:sub(#M.config.dir + 2)
+  local dir = vim.fn.fnamemodify(relative, ":h")
+  local notebook = dir == "." and "" or dir
+
+  local fresh = vim.uv.fs_stat(path) and read_note(path, notebook) or nil
+  for i, note in ipairs(M.notes) do
+    if note.path == path then
+      if not fresh then
+        table.remove(M.notes, i)
+        return nil
+      end
+      fresh.unread = note.unread
+      M.notes[i] = fresh
+      return fresh
+    end
+  end
+  if fresh then
+    table.insert(M.notes, 1, fresh)
+  end
+  return fresh
+end
+
+-- ---------------------------------------------------------------- writing
+
+local function slug(title)
+  local s = title:lower():gsub("[^%w%s-]", ""):gsub("%s+", "-"):gsub("%-+", "-")
+  return (s:gsub("^-", ""):gsub("-$", ""))
+end
+
+-- Serializes a note back to its file, preserving every frontmatter field it
+-- did not come to change.
+function M.save(note)
+  local front = vim.deepcopy(note.front or {})
+  set_front(front, "status", note.status or "none")
+  set_front(front, "pinned", tostring(note.pinned or false))
+
+  local lines = { "---" }
+  vim.list_extend(lines, front)
+  table.insert(lines, "---")
+  table.insert(lines, "")
+  vim.list_extend(lines, note.body or { "" })
+
+  vim.fn.mkdir(vim.fn.fnamemodify(note.path, ":h"), "p")
+  require("notes-ui.agents").claim(note.path) -- so the watcher ignores the echo
+  vim.fn.writefile(lines, note.path)
+  note.mtime = os.time()
+  note.date = relative_age(note.mtime)
+end
+
+-- Creates an empty note in `notebook` (a path relative to the notes dir, or
+-- "" for the root) and returns it. Never overwrites: a clashing name gets a
+-- numeric suffix.
+function M.create(title, notebook)
+  local dir = M.config.dir .. (notebook ~= "" and ("/" .. notebook) or "")
+  vim.fn.mkdir(dir, "p")
+
+  local base = slug(title)
+  if base == "" then
+    base = "untitled"
+  end
+  local path = dir .. "/" .. base .. ".md"
+  local n = 2
+  while vim.uv.fs_stat(path) do
+    path = ("%s/%s-%d.md"):format(dir, base, n)
+    n = n + 1
+  end
+
+  local note = {
+    path = path,
+    id = path,
+    title = title,
+    notebook = notebook,
+    tags = {},
+    status = "none",
+    pinned = false,
+    unread = false,
+    mtime = os.time(),
+    date = "today",
+    front = { "title: " .. title, "tags: []" },
+    body = { "" },
+  }
+  M.save(note)
+  table.insert(M.notes, 1, note)
+  return note
+end
+
+-- ---------------------------------------------------------------- querying
+
+function M.count(filter)
+  local n = 0
+  for _, note in ipairs(M.notes) do
+    if M.matches(note, filter) then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+-- A filter is { kind = "all"|"notebook"|"status"|"tag"|"templates", value = ... }.
+-- A notebook matches its sub-notebooks too, the way a collapsed notebook does
+-- in Inkdrop.
+function M.matches(note, filter)
+  if not filter or filter.kind == "all" then
+    return true
+  elseif filter.kind == "notebook" then
+    return note.notebook == filter.value or vim.startswith(note.notebook, filter.value .. "/")
+  elseif filter.kind == "status" then
+    return note.status == filter.value
+  elseif filter.kind == "tag" then
+    return vim.tbl_contains(note.tags, filter.value)
+  end
+  return false
+end
+
+-- Pinned first; within each group, most recently modified first.
+function M.list(filter)
+  if filter and filter.kind == "templates" then
+    return M.templates or {}
+  end
+  local pinned, rest = {}, {}
+  for _, note in ipairs(M.notes) do
+    if M.matches(note, filter) then
+      table.insert(note.pinned and pinned or rest, note)
+    end
+  end
+  return vim.list_extend(pinned, rest)
+end
+
+function M.status_of(key)
+  for _, s in ipairs(M.statuses) do
+    if s.key == key then
+      return s
+    end
+  end
+end
+
+return M

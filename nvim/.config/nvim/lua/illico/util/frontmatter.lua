@@ -1,6 +1,6 @@
 -- Valores conocidos de los campos del frontmatter de las notas.
 -- Fuente única compartida por:
---   * el picker al crear tickets (illico/plugins/obsidian.lua)
+--   * el picker al crear tickets
 --   * el source de autocompletado dentro del frontmatter
 --     (illico/util/cmp_frontmatter.lua)
 local M = {}

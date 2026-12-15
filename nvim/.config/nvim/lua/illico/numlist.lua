@@ -1,7 +1,6 @@
--- Numeración jerárquica (1., 1.1., 2.3.4) al inicio de línea: ni markdown ni
--- norg la reconocen como lista, así que se resalta a mano (un color por nivel)
--- y <leader><CR> continúa el ítem. Compartido por ftplugin/markdown.lua y
--- ftplugin/norg.lua.
+-- Numeración jerárquica (1., 1.1., 2.3.4) al inicio de línea: markdown no la
+-- reconoce como lista, así que se resalta a mano (un color por nivel) y
+-- <leader><CR> continúa el ítem. Lo usa ftplugin/markdown.lua.
 local M = {}
 
 vim.api.nvim_set_hl(0, "NumListLvl1", { fg = "#ed8796", bold = true })

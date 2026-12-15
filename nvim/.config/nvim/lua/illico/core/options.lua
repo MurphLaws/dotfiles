@@ -64,7 +64,7 @@ vim.opt.updatetime = 200
 vim.opt.timeoutlen = 300
 
 -- Wrapping global desactivado (ideal para código)
--- Se activa localmente en orgmode/markdown según sea necesario
+-- Se activa localmente en markdown según sea necesario
 vim.opt.wrap = true
 
 -- Scroll de rueda: pasos chicos (1 línea por tick) para que en prosa envuelta

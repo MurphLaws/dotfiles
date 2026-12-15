@@ -87,9 +87,9 @@ return {
 			-- Markdown (code actions: "Create a Table of Contents", diagnósticos de links)
 			marksman = {
 				-- Marksman resuelve wiki-links por nombre de archivo/título y no
-				-- entiende los aliases de Obsidian, así que [[alias]] dispara un
-				-- falso "Link to non-existent document". Se filtra ese diagnóstico;
-				-- obsidian-ls sí resuelve aliases y el resto de marksman queda intacto.
+				-- entiende los alias, así que [[alias]] dispara un falso
+				-- "Link to non-existent document". Se filtra ese diagnóstico y
+				-- el resto de marksman queda intacto.
 				handlers = {
 					["textDocument/publishDiagnostics"] = function(err, result, ctx)
 						if result and result.diagnostics then

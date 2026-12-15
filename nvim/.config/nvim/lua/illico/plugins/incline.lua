@@ -33,13 +33,6 @@ return {
 				local full_path = vim.api.nvim_buf_get_name(props.buf)
 				local display_path = vim.fn.fnamemodify(full_path, ":~:.:h")
 
-				-- 🔵 CUSTOM FIX: Shorten iCloud paths
-				-- Replaces the long ugly iCloud path with just "iCloud/org"
-				display_path = display_path:gsub(
-					"Library/Mobile Documents/iCloud~com~appsonthemove~beorg/Documents/org",
-					"iCloud/org"
-				)
-
 				-- Shorten macOS temp folder paths (/private/var/folders/...)
 				display_path = display_path:gsub("^/private/var/folders/.*", "tmp")
 

@@ -1,0 +1,120 @@
+-- notes-ui palette, derived from the active colorscheme. Nothing is
+-- hardcoded: it is recomputed on the ColorScheme autocmd.
+--
+-- Oxide runs with transparent=true so ghostty's translucency shows through,
+-- which means the panes paint NO background of their own: the hierarchy comes
+-- from dividers, color and weight instead of blocks of fill.
+
+local M = {}
+
+local function hexof(group, attr, fallback)
+  local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = group, link = false })
+  if ok and hl and hl[attr] then
+    return string.format("#%06x", hl[attr])
+  end
+  return fallback
+end
+
+-- Blend two hex colors, `amount` 0 = a, 1 = b.
+local function blend(a, b, amount)
+  local function parts(h)
+    return tonumber(h:sub(2, 3), 16), tonumber(h:sub(4, 5), 16), tonumber(h:sub(6, 7), 16)
+  end
+  local ar, ag, ab = parts(a)
+  local br, bg, bb = parts(b)
+  return string.format(
+    "#%02x%02x%02x",
+    math.floor(ar + (br - ar) * amount),
+    math.floor(ag + (bg - ag) * amount),
+    math.floor(ab + (bb - ab) * amount)
+  )
+end
+
+function M.palette()
+  local text = hexof("Normal", "fg", "#e6e6e6")
+  local muted = hexof("Comment", "fg", "#6b7280")
+  return {
+    text = text,
+    muted = muted,
+    faint = blend(muted, "#000000", 0.35), -- dividers: dimmer than a comment
+    accent = hexof("Function", "fg", "#8aadf4"),
+    red = hexof("DiagnosticError", "fg", "#ed8796"),
+    green = hexof("DiagnosticOk", "fg", "#a6da95"),
+    yellow = hexof("DiagnosticWarn", "fg", "#eed49f"),
+    blue = hexof("DiagnosticInfo", "fg", "#8aadf4"),
+    purple = hexof("DiagnosticHint", "fg", "#c6a0f6"),
+    -- Background of the selected row: the only thing that paints a bg.
+    -- CursorLine is usually tuned per theme; Visual is the fallback.
+    sel_bg = hexof("CursorLine", "bg", hexof("Visual", "bg", "#2a2e36")),
+  }
+end
+
+-- Groups are set unconditionally so they override anything left behind by a
+-- previous load of the theme.
+-- A flash has to read as a tint, not a slab of color: the accent is pulled
+-- most of the way down towards the selection background.
+local function blend_hl(accent, base)
+  return blend(base, accent, 0.28)
+end
+
+function M.apply()
+  local p = M.palette()
+  local hl = vim.api.nvim_set_hl
+  local function set(name, opts)
+    hl(0, "Notes" .. name, opts)
+  end
+
+  set("Title", { fg = p.accent, bold = true })
+  set("Section", { fg = p.faint, bold = true })
+  set("Item", { fg = p.text })
+  set("ItemDim", { fg = p.muted })
+  set("Count", { fg = p.faint })
+  set("Divider", { fg = p.faint })
+  set("Icon", { fg = p.muted })
+  set("IconActive", { fg = p.accent })
+
+  -- Selection: accent bar on the left plus a faint background across the row.
+  set("Sel", { bg = p.sel_bg })
+  set("SelText", { fg = p.text, bg = p.sel_bg, bold = true })
+  set("SelDim", { fg = p.muted, bg = p.sel_bg })
+  set("SelBar", { fg = p.accent, bg = p.sel_bg })
+  -- Unfocused pane: the selection stays, but its bar dims. That is the app's
+  -- focus cue, since the real cursor is hidden.
+  set("SelBarDim", { fg = p.faint, bg = p.sel_bg })
+
+  -- Frame chrome: border, title and key hints.
+  set("Border", { fg = p.faint })
+  set("BorderFocus", { fg = p.accent })
+  set("Frame", { fg = p.muted })
+  set("FrameTitle", { fg = p.accent, bold = true })
+  set("FrameFooter", { fg = p.faint })
+
+  set("StatusActive", { fg = p.blue })
+  set("StatusOnHold", { fg = p.yellow })
+  set("StatusCompleted", { fg = p.green })
+  set("StatusDropped", { fg = p.red })
+  set("Pin", { fg = p.yellow })
+
+  -- Agent activity: teal for reads, amber for writes and unread notes. Same
+  -- code Inkdrop uses, so the colors mean the same thing here.
+  set("AgentRead", { fg = p.green })
+  set("AgentWrite", { fg = p.yellow })
+  set("Unread", { fg = p.yellow })
+  set("AgentCount", { fg = p.text, bold = true })
+  -- The row flash while an agent is working, as in Inkdrop: teal for a read,
+  -- amber for a write.
+  set("FlashRead", { bg = blend_hl(p.green, p.sel_bg) })
+  set("FlashWrite", { bg = blend_hl(p.yellow, p.sel_bg) })
+
+  for name, color in pairs({ work = p.blue, personal = p.green, bug = p.red, research = p.purple }) do
+    set("Tag" .. name:sub(1, 1):upper() .. name:sub(2), { fg = color })
+  end
+  set("TagDefault", { fg = p.muted })
+end
+
+function M.tag_hl(tag)
+  local known = { work = "TagWork", personal = "TagPersonal", bug = "TagBug", research = "TagResearch" }
+  return "Notes" .. (known[tag] or "TagDefault")
+end
+
+return M

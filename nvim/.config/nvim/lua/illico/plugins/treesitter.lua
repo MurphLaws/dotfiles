@@ -12,7 +12,6 @@
 --   * el highlighting y el indent se activan a mano por FileType
 --   * los módulos (incremental_selection, textobjects…) desaparecieron
 
--- `norg` no está en el registro de `main`: ese parser lo aporta neorg.
 local ensure_installed = {
 	"bash",
 	"c",

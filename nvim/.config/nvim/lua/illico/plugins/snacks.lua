@@ -107,13 +107,6 @@ return {
 				desc = "Find Config Files",
 			},
 			{
-				"<leader>po",
-				function()
-					require("snacks").picker.files({ cwd = "~/orgfiles", glob = "*.org" })
-				end,
-				desc = "Find Org Files",
-			},
-			{
 				-- pb = buffers abiertos; la búsqueda dentro del buffer actual
 				-- (telescope) quedó en pB. focus="list": se navega solo con
 				-- flechas/j/k, sin tipear para filtrar.
