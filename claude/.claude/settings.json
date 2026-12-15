@@ -183,6 +183,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|mcp__notes__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.local/bin/notes-agent-activity.py",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   },
   "statusLine": {
