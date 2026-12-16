@@ -48,7 +48,7 @@ function M.palette()
     yellow = hexof("DiagnosticWarn", "fg", "#eed49f"),
     blue = hexof("DiagnosticInfo", "fg", "#8aadf4"),
     purple = hexof("DiagnosticHint", "fg", "#c6a0f6"),
-    -- Background of the selected row: the only thing that paints a bg.
+    -- Background of the selected row and of the focused pane.
     -- CursorLine is usually tuned per theme; Visual is the fallback.
     sel_bg = hexof("CursorLine", "bg", hexof("Visual", "bg", "#2a2e36")),
   }
@@ -89,7 +89,7 @@ function M.apply()
 
   -- Frame chrome: border, title and key hints.
   set("Border", { fg = p.faint })
-  set("BorderFocus", { fg = p.accent })
+  set("BorderFocus", { fg = p.accent, bold = true })
   set("Frame", { fg = p.muted })
   set("FrameTitle", { fg = p.accent, bold = true })
   set("FrameFooter", { fg = p.faint })
@@ -108,14 +108,23 @@ function M.apply()
   -- code Inkdrop uses, so the colors mean the same thing here.
   set("AgentRead", { fg = p.green })
   set("AgentWrite", { fg = p.yellow })
-  set("Unread", { fg = p.yellow })
+  -- The bell: green, same as the tint of the row it sits on.
+  set("Unread", { fg = p.green })
   -- Agent access: the one thing in the panel worth noticing at a glance.
   set("Shared", { fg = p.purple, bold = true })
+  -- `@path` in a note body: a pointer at a file, so it reads like a link.
+  set("Context", { fg = p.blue, underline = true })
   set("AgentCount", { fg = p.text, bold = true })
-  -- The row flash while an agent is working, as in Inkdrop: teal for a read,
-  -- amber for a write.
-  set("FlashRead", { bg = blend_hl(p.green, p.sel_bg) })
-  set("FlashWrite", { bg = blend_hl(p.yellow, p.sel_bg) })
+  -- The row is tinted for as long as the state lasts, not for a moment, and
+  -- the two states read at a glance: orange means an agent is in there right
+  -- now, green means it finished and left you something to look at. Reads and
+  -- writes share the orange — while it is happening the distinction does not
+  -- change what you do about it.
+  local orange = blend(p.yellow, p.red, 0.45)
+  set("Working", { fg = orange })
+  set("FlashRead", { bg = blend_hl(orange, p.sel_bg) })
+  set("FlashWrite", { bg = blend_hl(orange, p.sel_bg) })
+  set("TintUnread", { bg = blend(p.sel_bg, p.green, 0.16) })
 
   -- Selection trail: the row you just left keeps a fading ghost of the
   -- selection for three frames, so a jump reads as movement instead of a cut.
@@ -136,6 +145,23 @@ function M.apply()
   M._tag_palette = { p.blue, p.green, p.yellow, p.purple, p.red, p.accent }
   M._tag_base = p.sel_bg
   M._tag_made = {}
+end
+
+-- One highlight group per client, in its own brand colour, made on first use
+-- the same way tag chips are.
+function M.client_hl(name)
+  local icons = require("notes-ui.icons")
+  local _, color = icons.client(name)
+  if not color then
+    return "NotesShared"
+  end
+  local group = "NotesClient" .. (name:gsub("%W", "_"))
+  M._clients = M._clients or {}
+  if not M._clients[group] then
+    vim.api.nvim_set_hl(0, group, { fg = color, bold = true })
+    M._clients[group] = true
+  end
+  return group
 end
 
 -- Sum of the name's bytes: cheap, stable across sessions, and spreads well

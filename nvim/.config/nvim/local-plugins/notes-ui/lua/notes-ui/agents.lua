@@ -109,6 +109,29 @@ local function read_log(dir)
   return sessions
 end
 
+-- Notes an agent touched in the last few seconds, as path -> "read"|"write".
+-- A tool call is instantaneous, so there is no "started / finished" to read:
+-- a recent event is the only honest signal that work is happening, and it is
+-- what the spinner in the list runs on.
+-- ponytail: a time window, not real progress. If the MCP server ever sends a
+-- start/end pair, switch to that.
+M.WORKING = 6
+
+function M.working()
+  local now, out = os.time(), {}
+  for _, session in ipairs(M.sessions) do
+    for _, ev in ipairs(session.events) do
+      if ev.path and now - ev.ts <= M.WORKING then
+        -- A write outranks a read in the same window: it is the louder event.
+        if ev.action == "write" or not out[ev.path] then
+          out[ev.path] = ev.action
+        end
+      end
+    end
+  end
+  return out
+end
+
 function M.refresh(dir)
   M.sessions = read_log(dir)
   return M.sessions

@@ -182,6 +182,50 @@ def _read(path: Path) -> Note:
     )
 
 
+# ───────────────────────────────────────────────────── contexto con @path
+#
+# Dentro de una nota, `@src/model.py` o `@docs/` nombra un archivo o una
+# carpeta que el usuario quiere que el agente mire. No hace falta ampliar las
+# concesiones para eso: la nota ya está concedida y los archivos los lee el
+# propio agente con sus herramientas. Aquí solo se resuelven las rutas, que es
+# lo que el agente no puede adivinar.
+#
+# Se resuelven contra la raíz del repo cuando el vault es el `.notes` de uno,
+# que es el caso en el que esto importa: una nota dentro del repo habla del
+# repo en los términos del repo.
+
+AT_REF = re.compile(r"(?<![\w`/])@([~./][^\s`,;)\]]*|[\w.-]+/[^\s`,;)\]]*|[\w-]+\.[\w-]+)")
+
+
+def _context_root() -> Path:
+    return NOTES_DIR.parent if NOTES_DIR.name == ".notes" else NOTES_DIR
+
+
+def _context(body: str) -> list[dict]:
+    root, out, seen = _context_root(), [], set()
+    for match in AT_REF.finditer(body):
+        raw = match.group(1)
+        if raw in seen:
+            continue
+        seen.add(raw)
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = root / path
+        try:
+            path = path.resolve()
+        except OSError:
+            continue
+        out.append(
+            {
+                "ref": f"@{raw}",
+                "path": str(path),
+                "exists": path.exists(),
+                "kind": "dir" if path.is_dir() else "file" if path.is_file() else None,
+            }
+        )
+    return out
+
+
 def _write(note: Note) -> None:
     lines = ["---", *note.front, "---", "", *note.body.split("\n")]
     note.path.parent.mkdir(parents=True, exist_ok=True)
@@ -423,15 +467,20 @@ def list_notes(*, ctx: Context, query: str = "", limit: int = 50) -> dict:
 
 @mcp.tool()
 def read_note(*, ctx: Context, ref: str) -> dict:
-    """Devuelve una nota entera: metadatos y cuerpo.
+    """Devuelve una nota entera: metadatos, cuerpo y su contexto.
 
     `ref` es la referencia que te dio el usuario (`note:3f9a2c71`). Falla si no
     te la han entregado o si la tiene otro agente.
+
+    `context` son los `@ruta` que aparecen en el cuerpo, ya resueltos a rutas
+    absolutas: archivos y carpetas que el usuario quiere que mires para
+    trabajar esta nota. Léelos con tus propias herramientas antes de ponerte;
+    si `exists` es false, dilo en vez de inventarte el contenido.
     """
     client = _client(ctx)
     note = _open(ref, client)
     _log(client, "read", note.path)
-    return {**note.summary(), "body": note.body}
+    return {**note.summary(), "body": note.body, "context": _context(note.body)}
 
 
 @mcp.tool()
@@ -507,6 +556,7 @@ def update_note(
     ctx: Context,
     ref: str,
     body: str | None = None,
+    append: str | None = None,
     status: str | None = None,
     pinned: bool | None = None,
     add_tags: list[str] | None = None,
@@ -516,11 +566,18 @@ def update_note(
     """Actualiza una nota. Solo toca lo que se le pasa; el resto del
     frontmatter se escribe de vuelta tal cual. `ref` es la referencia que te
     dio el usuario. Falla si no te la han entregado o si la tiene otro
-    agente."""
+    agente.
+
+    `body` reemplaza el cuerpo entero; `append` lo alarga por el final sin
+    tener que releer la nota. Los dos a la vez es un error."""
     client = _client(ctx)
     note = _open(ref, client)
+    if body is not None and append is not None:
+        raise ValueError("pasa body o append, no los dos")
     if body is not None:
         note.body = body
+    if append is not None:
+        note.body = note.body.rstrip("\n") + "\n\n" + append.strip("\n") + "\n"
     if status is not None:
         if status not in STATUSES:
             raise ValueError(f"status debe ser uno de {STATUSES}")

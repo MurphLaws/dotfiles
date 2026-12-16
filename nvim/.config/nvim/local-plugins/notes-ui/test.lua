@@ -104,6 +104,7 @@ assert(#data.list({ kind = "notebook", value = "inbox" }) >= 2, "notebook filter
 
 -- Agent activity: the log is parsed into sessions and shown in the sidebar.
 local agents = require("notes-ui.agents")
+local icons = require("notes-ui.icons")
 local now = os.time()
 vim.fn.writefile({
   vim.json.encode({ ts = now - 120, session = "a1b2c3", client = "Claude Code", action = "read", path = root .. "/inbox/booking.md" }),
@@ -118,11 +119,27 @@ assert(sessions[1].label == "Claude Code", "the client name comes from the log")
 assert(#sessions[1].events == 2, "both events of the live session must show")
 assert(sessions[1].events[1].action == "write", "events are newest first")
 
+-- Work in flight: a fresh event marks its note as being worked on, an old
+-- one does not. This is what the spinner in the list runs on.
+local working = agents.working()
+assert(working[root .. "/habit-tracker.md"] == nil, "a 30s-old event is no longer work in flight")
+vim.fn.writefile({
+  vim.json.encode({ ts = now, session = "a1b2c3", client = "Claude Code", action = "write", path = root .. "/habit-tracker.md" }),
+}, root .. "/" .. agents.LOG)
+agents.refresh(root)
+assert(agents.working()[root .. "/habit-tracker.md"] == "write", "a just-now event must read as work in flight")
+
 nu.close()
 nu.open()
 local side = text_of("sidebar")
 assert(side:match("1 agent connected"), "the sidebar must show the connected agent:\n" .. side)
 assert(side:match("Claude Code"), "the session must be listed by name")
+-- ...and the note it is working on spins in the list.
+local listed, spinning = text_of("list"), false
+for _, frame in ipairs(icons.spinner) do
+  spinning = spinning or listed:find(frame, 1, true) ~= nil
+end
+assert(spinning, "the working note must show the spinner:\n" .. listed)
 
 -- An external write marks the note unread, the way an agent's write does.
 local target = data.list({ kind = "all" })[1]
@@ -335,6 +352,101 @@ assert(workbooks.owning(repo .. "/main.py") == nil, "a removed workbook still ow
 vim.cmd("enew!")
 vim.fn.delete(vim.fn.fnamemodify(workbooks.state_file, ":h"), "rf")
 vim.fn.delete(repo, "rf")
+
+-- ---------------------------------------------------------------- notebooks
+-- A notebook is a directory: creating one is enough to have it listed, and
+-- deleting one is refused while anything is still inside it.
+assert(data.create_notebook("proyectos"), "the notebook was not created")
+assert(data.create_notebook("proyectos") == false, "an existing notebook must not be recreated")
+data.load()
+local listed = false
+for _, nb in ipairs(data.notebooks) do
+  listed = listed or nb.name == "proyectos"
+end
+assert(listed, "a new notebook must show in the sidebar model")
+
+local inside = data.create("Dentro", "proyectos")
+assert(data.delete_notebook("proyectos") == false, "a notebook with notes in it must not be deleted")
+data.trash(inside)
+assert(data.delete_notebook("proyectos"), "an empty notebook must be deleted")
+assert(vim.fn.isdirectory(root .. "/proyectos") == 0, "the directory is still there")
+
+-- ------------------------------------------------------- the lost update
+-- The panel holds an edit, an agent writes the same note: the agent's write
+-- must survive. Before this guard the pending save wrote the stale body back
+-- and the whole agent write disappeared.
+local victim = data.create("Lost update", "")
+victim.body = { "mio" }
+assert(data.save(victim), "the first save must go through")
+
+vim.fn.writefile({ "---", "title: Lost update", "---", "", "ESCRITO POR EL AGENTE" }, victim.path)
+-- The file is newer than the copy the panel holds...
+local disk = vim.uv.fs_stat(victim.path)
+victim.mtime = disk.mtime.sec - 1
+victim.body = { "mio otra vez" }
+assert(data.save(victim) == false, "saving over a newer file must be refused")
+assert(
+  vim.tbl_contains(vim.fn.readfile(victim.path), "ESCRITO POR EL AGENTE"),
+  "the agent write was overwritten:\n" .. table.concat(vim.fn.readfile(victim.path), "\n")
+)
+-- ...and reloading brings the agent's text into the panel.
+local recovered = data.reload_note(victim.path)
+assert(vim.tbl_contains(recovered.body, "ESCRITO POR EL AGENTE"), "the reload did not pick up the agent write")
+assert(data.save(recovered), "once reloaded, saving works again")
+
+-- ------------------------------------------------------- context (@path)
+-- `@ruta` inside a note names a file or a folder for the agent. The panel
+-- has to find them to highlight and follow them; the MCP server resolves
+-- them for the agent.
+local ctx = refs.contexts("Mira @src/model.py y la carpeta @docs/ antes de tocar @README.md")
+assert(#ctx == 3, "expected three @paths, got " .. #ctx .. ": " .. vim.inspect(ctx))
+assert(ctx[2] == "docs/", "a folder keeps its slash: " .. tostring(ctx[2]))
+assert(#refs.contexts("escribe a correo@ejemplo.com") == 0, "an email address is not a context ref")
+assert(refs.resolve("/tmp/repo", "src/model.py") == "/tmp/repo/src/model.py", "relative paths resolve against the root")
+assert(refs.resolve("/tmp/repo", "/etc/hosts") == "/etc/hosts", "an absolute path is left alone")
+
+-- ------------------------------------------- end to end: the open panel
+-- Everything above tests the pieces. This is the scenario that was broken:
+-- the panel is open with an edit still pending, an agent writes into the
+-- same note, and nothing may be lost — the agent's text survives on disk and
+-- the panel shows it without being told to reload.
+--
+-- A vault of its own, with a single note in it, so "the selected note" is
+-- not a guess.
+nu.close()
+local solo = root .. "-e2e"
+vim.fn.delete(solo, "rf")
+vim.fn.mkdir(solo, "p")
+local e2e = solo .. "/lost-update.md"
+vim.fn.writefile({ "---", "title: Lost update", "status: active", "---", "", "viejo" }, e2e)
+nu.setup({ dir = solo, animate = false })
+nu.open()
+vim.wait(200)
+
+-- You type into the note...
+local _, body_buf = win_of("body")
+vim.bo[body_buf].modifiable = true
+vim.api.nvim_buf_set_lines(body_buf, 0, -1, false, { "viejo", "tecleado por mi" })
+vim.api.nvim_exec_autocmds("TextChanged", { buffer = body_buf })
+vim.wait(50)
+
+-- ...and before your edit is flushed, an agent writes the same file.
+vim.fn.writefile(
+  { "---", "title: Lost update", "status: active", "---", "", "viejo", "", "ESCRITO POR EL AGENTE" },
+  e2e
+)
+vim.wait(2500, function()
+  return false
+end)
+
+local on_disk = table.concat(vim.fn.readfile(e2e), "\n")
+assert(on_disk:find("ESCRITO POR EL AGENTE", 1, true), "the panel overwrote the agent's write:\n" .. on_disk)
+assert(
+  text_of("body"):find("ESCRITO POR EL AGENTE", 1, true),
+  "the panel did not reload the note on its own:\n" .. text_of("body")
+)
+nu.close()
+vim.fn.delete(solo, "rf")
 
 vim.fn.delete(root, "rf")
 print("notes-ui: all checks passed")

@@ -20,6 +20,40 @@ local M = {}
 -- hand.
 local PATTERN = "`([^`]-):(%d+)`"
 
+-- A context reference: `@src/model.py`, `@docs/`, `@~/notas/algo.md`. It names
+-- a file or a folder the note wants an agent to look at, and it is resolved
+-- against the workbook root — the repo, not the notes directory — so a note
+-- living in <repo>/.notes talks about the repo in the repo's own terms.
+-- The leading [^%w_@] is what keeps `correo@ejemplo.com` out of this: an `@`
+-- glued to the end of a word is an address, not a reference. The text is
+-- matched with a space in front so a line can also start with one.
+local AT = "[^%w_@]@([~%./][^%s`,;%)%]]*)" -- @~/x, @./x, @/x
+local AT_REL = "[^%w_@]@([%w_%-%.]+/[^%s`,;%)%]]*)" -- @src/x
+local AT_FILE = "[^%w_@]@([%w_%-]+%.[%w_%-]+)" -- @README.md
+
+--- Every `@path` on a line, in order.
+--- @return string[]
+function M.contexts(text)
+  local found, seen = {}, {}
+  for _, pattern in ipairs({ AT, AT_REL, AT_FILE }) do
+    for path in (" " .. text):gmatch(pattern) do
+      if not seen[path] then
+        seen[path] = true
+        table.insert(found, path)
+      end
+    end
+  end
+  return found
+end
+
+--- Absolute path of a `@path`, resolved against the workbook root.
+function M.resolve(root, path)
+  if path:sub(1, 1) == "~" or path:sub(1, 1) == "/" then
+    return vim.fn.fnamemodify(vim.fn.expand(path), ":p")
+  end
+  return vim.fs.normalize(root .. "/" .. path)
+end
+
 --- @return table|nil { path = string, line = integer, from = integer }
 function M.parse(text)
   local path, line = text:match(PATTERN)

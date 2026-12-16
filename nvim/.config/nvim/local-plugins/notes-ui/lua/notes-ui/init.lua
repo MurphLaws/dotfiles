@@ -32,6 +32,9 @@ M.config = {
   sidebar_width = 26,
   list_width = 46,
   animate = true, -- staggered fade-in
+  -- How faded the panes you are not in look. The focused pane is the only
+  -- one at full strength, which is the whole cue. 0 turns it off.
+  dim_unfocused = 18,
   map_churn = 15, -- rows in the "what changes most" section of a repo map
   home = nil, -- the personal vault; filled from data.config.dir on first open
 }
@@ -277,19 +280,25 @@ local function sidebar_model()
   agent_row("", { rule = true })
   agent_row(("  %s %s  %d agent%s connected"):format(
     S.agents_open and icons.chevron_down or icons.chevron_right,
-    icons.agent,
+    n == 1 and icons.client(sessions[1].client) or icons.agent,
     n,
     n == 1 and "" or "s"
   ), { agents = true })
   if S.agents_open then
     local width = S.geo and S.geo.sidebar.width or 26
     for _, agent in ipairs(sessions) do
-      agent_row("     " .. agent.label, { agent = true, when = agent.last })
+      agent_row(("     %s %s"):format(icons.client(agent.client), agent.label), {
+        agent = true,
+        client = agent.client,
+        when = agent.last,
+      })
       for _, ev in ipairs(agent.events) do
         -- The timestamp is right-aligned virtual text, so the title has to be
         -- cut short enough to leave room for it.
         local room = width - 8 - #ev.when - 1
-        agent_row(("      %s %s"):format(icons.dot, truncate(ev.note, room)), { event = ev })
+        -- The glyph says what happened; the colour only reinforces it.
+        local glyph = ev.action == "write" and icons.write or icons.read
+        agent_row(("      %s %s"):format(glyph, truncate(ev.note, room)), { event = ev })
       end
     end
   end
@@ -307,37 +316,81 @@ end
 
 -- The frame buffer is mostly spaces: it only carries the two vertical
 -- dividers, in the columns the panes leave free.
+-- The frame buffer is mostly spaces: it carries the seams between panes and,
+-- around the pane you are in, a box. The box is the focus cue — a shade of
+-- background is too quiet to find at a glance, and an edge is what the eye
+-- uses to tell panels apart anyway.
+--
+-- Only the focused pane gets a box. Drawing all three would put a second ring
+-- right inside the frame's own border and the window would read as a grid of
+-- cells instead of three panes.
+local SEAM = "│"
+local BOX = { h = "━", v = "┃", tl = "┏", tr = "┓", bl = "┗", br = "┛" }
+
 local function render_frame()
   local buf = S.bufs.frame
   local g = S.geo
-  -- Columns (in cells) where the dividers go: the gaps between panes.
-  local gaps = { g.sidebar.width, g.sidebar.width + 1 + g.list.width }
+  local W, H = g.frame.width, g.frame.height
 
-  -- The line is built cell by cell rather than with sub(): "│" is three bytes
-  -- wide, so slicing by bytes would misplace the second divider.
-  local cells, byte_cols, at = {}, {}, 0
-  for i = 0, g.frame.width - 1 do
-    if vim.tbl_contains(gaps, i) then
-      cells[#cells + 1] = "│"
-      byte_cols[#byte_cols + 1] = at
-      at = at + #"│"
-    else
-      cells[#cells + 1] = " "
-      at = at + 1
+  -- One cell per column, so the three-byte glyphs never get sliced by byte.
+  local grid = {}
+  for r = 0, H - 1 do
+    grid[r] = {}
+    for c = 0, W - 1 do
+      grid[r][c] = { " " }
     end
   end
-  local row = table.concat(cells)
 
-  local lines = {}
-  for _ = 1, g.frame.height do
-    lines[#lines + 1] = row
+  local function put(r, c, char, group)
+    if grid[r] and grid[r][c] then
+      grid[r][c] = { char, group }
+    end
   end
+
+  -- Seams: the plain line between two panes, full height.
+  for _, box in ipairs({ g.boxes.list, g.boxes.body }) do
+    for r = 1, H - 2 do
+      put(r, box.from, SEAM, "NotesDivider")
+    end
+  end
+
+  -- ...and the box of the focused pane on top of them. It shares its seam
+  -- columns with its neighbours, so being drawn last is what makes the line
+  -- between two panes belong to the one you are in.
+  local box = g.boxes[S.focus == "sidebar" and "sidebar" or S.focus == "list" and "list" or "body"]
+  if box then
+    for c = box.from, box.to do
+      put(0, c, BOX.h, "NotesBorderFocus")
+      put(H - 1, c, BOX.h, "NotesBorderFocus")
+    end
+    for r = 1, H - 2 do
+      put(r, box.from, BOX.v, "NotesBorderFocus")
+      put(r, box.to, BOX.v, "NotesBorderFocus")
+    end
+    put(0, box.from, BOX.tl, "NotesBorderFocus")
+    put(0, box.to, BOX.tr, "NotesBorderFocus")
+    put(H - 1, box.from, BOX.bl, "NotesBorderFocus")
+    put(H - 1, box.to, BOX.br, "NotesBorderFocus")
+  end
+
+  local lines, marks = {}, {}
+  for r = 0, H - 1 do
+    local cells, at = {}, 0
+    for c = 0, W - 1 do
+      local char, group = grid[r][c][1], grid[r][c][2]
+      cells[#cells + 1] = char
+      if group then
+        marks[#marks + 1] = { row = r, col = at, len = #char, hl = group }
+      end
+      at = at + #char
+    end
+    lines[#lines + 1] = table.concat(cells)
+  end
+
   set_lines(buf, lines)
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-  for line = 0, g.frame.height - 1 do
-    for _, col in ipairs(byte_cols) do
-      hl(buf, line, col, #"│", "NotesDivider")
-    end
+  for _, mark in ipairs(marks) do
+    hl(buf, mark.row, mark.col, mark.len, mark.hl)
   end
 end
 
@@ -367,12 +420,18 @@ local function render_sidebar()
       hl(buf, line, 0, #r.text, "NotesAgentCount")
     elseif r.opts.agent then
       hl(buf, line, 0, #r.text, "NotesItem")
+      local glyph = icons.client(r.opts.client)
+      local col = r.text:find(glyph, 1, true)
+      if col then
+        hl(buf, line, col - 1, #glyph, theme.client_hl(r.opts.client or ""))
+      end
       right_text(buf, line, r.opts.when, "NotesCount")
     elseif r.opts.event then
       hl(buf, line, 0, #r.text, "NotesItemDim")
-      local col = r.text:find(icons.dot, 1, true)
+      local glyph = r.opts.event.action == "write" and icons.write or icons.read
+      local col = r.text:find(glyph, 1, true)
       if col then
-        hl(buf, line, col - 1, #icons.dot, r.opts.event.action == "write" and "NotesAgentWrite" or "NotesAgentRead")
+        hl(buf, line, col - 1, #glyph, r.opts.event.action == "write" and "NotesAgentWrite" or "NotesAgentRead")
       end
       right_text(buf, line, r.opts.event.when, "NotesCount")
     elseif r.opts.section then
@@ -425,13 +484,46 @@ local function st_icon(note)
   return st and st.icon or " "
 end
 
-local function render_list()
+local render_list
+
+-- The spinner only turns while an agent is actually working on something, so
+-- an idle panel costs nothing: `render_list` starts the timer when it finds
+-- work and stops it when there is none left.
+local spin_frame, spin_timer = 1, nil
+
+local function spin_stop()
+  if spin_timer and not spin_timer:is_closing() then
+    spin_timer:stop()
+    spin_timer:close()
+  end
+  spin_timer = nil
+end
+
+local function spin_sync(busy)
+  if busy and not spin_timer then
+    spin_timer = assert(vim.uv.new_timer())
+    spin_timer:start(90, 90, vim.schedule_wrap(function()
+      if not is_open() then
+        return spin_stop()
+      end
+      spin_frame = spin_frame % #icons.spinner + 1
+      render_list()
+    end))
+  elseif not busy then
+    spin_stop()
+  end
+end
+
+function render_list()
   local buf = S.bufs.list
   S.notes = data.list(S.filter)
   S.note_idx = math.max(1, math.min(S.note_idx, #S.notes))
 
   -- Las concesiones se leen una vez por repintado, no una por nota.
   local grants = data.grants()
+  -- Idem: who is being worked on right now, read once for the whole list.
+  local working = agents.working()
+  local busy_any = false
   local width = M.config.list_width
   local lines = { "", "  " .. list_header_text(), "" }
   local header_count = #lines
@@ -440,7 +532,12 @@ local function render_list()
   for i, note in ipairs(S.notes) do
     local start = #lines
     local pin = note.pinned and ("  " .. icons.pin) or ""
-    local unread = note.unread and (" " .. icons.dot) or ""
+    -- One slot, two states: an agent at work spins there, and when it is
+    -- done the bell stays until you open the note.
+    local busy = working[note.path]
+    busy_any = busy_any or busy ~= nil
+    local marker = busy and icons.spinner[spin_frame] or (note.unread and icons.bell) or nil
+    local unread = marker and (" " .. marker) or ""
     -- An open padlock marks the notes an agent is allowed to read and write.
     -- Its absence is the default: a note is private until you grant access.
     local shared = grants and data.holder(note, grants) and ("  " .. icons.unlocked) or ""
@@ -497,10 +594,13 @@ local function render_list()
     if note.pinned then
       hl(buf, b.from, #lines[b.from + 1] - #icons.pin, #icons.pin, "NotesPin")
     end
-    if note.unread then
-      local col = lines[b.from + 1]:find(icons.dot, 1, true)
+    local busy = working[note.path]
+    local marker = busy and icons.spinner[spin_frame] or (note.unread and icons.bell) or nil
+    if marker then
+      local col = lines[b.from + 1]:find(marker, 1, true)
       if col then
-        hl(buf, b.from, col - 1, #icons.dot, "NotesUnread")
+        -- Orange while the agent is in there, green once it is your turn.
+        hl(buf, b.from, col - 1, #marker, busy and "NotesWorking" or "NotesUnread")
       end
     end
     if data.holder(note, grants) then
@@ -524,17 +624,22 @@ local function render_list()
       end
     end
 
-    if note.flash then
-      for l = b.from, b.to do
-        vim.api.nvim_buf_set_extmark(buf, ns, l, 0, {
-          line_hl_group = note.flash == "write" and "NotesFlashWrite" or "NotesFlashRead",
-        })
-      end
-    end
+    -- The row's own tint says what is going on with it: an agent is working
+    -- here right now, or it left something you have not read.
+    local tint = busy and "NotesFlashWrite" or note.unread and "NotesTintUnread" or nil
     if sel then
       mark_selected(buf, b.from, b.to, S.focus == "list")
     end
+    -- After the selection, and above it: on the selected row the state is
+    -- what you need to see, and the accent bar still says which row it is.
+    if tint then
+      for l = b.from, b.to do
+        vim.api.nvim_buf_set_extmark(buf, ns, l, 0, { line_hl_group = tint, priority = 5000 })
+      end
+    end
   end
+
+  spin_sync(busy_any)
 end
 
 -- -------------------------------------------------------------- open note
@@ -567,10 +672,15 @@ local function render_header()
 
   local holder = data.holder(note)
   if holder then
-    meta = meta
-      .. "   "
-      .. icons.unlocked
-      .. (holder == "pending" and " shared — waiting for an agent" or (" held by " .. holder))
+    -- Who holds the note is a glyph, not a sentence: the padlock says it is
+    -- shared, the icon next to it says with whom.
+    -- Who holds the note is a glyph, not a sentence: the padlock says it is
+    -- shared, the icon next to it says with whom. Nobody has claimed it yet?
+    -- Then the padlock on its own is the whole story.
+    meta = meta .. "   " .. icons.unlocked
+    if holder ~= "pending" then
+      meta = meta .. " " .. (icons.client(holder))
+    end
   end
 
   local width = vim.api.nvim_win_get_width(S.wins.header)
@@ -597,7 +707,11 @@ local function render_header()
   if holder then
     local col = meta:find(icons.unlocked, 1, true)
     if col then
-      hl(buf, 1, col - 1, #meta - col + 1, "NotesShared")
+      hl(buf, 1, col - 1, #icons.unlocked, "NotesShared")
+      -- The client's own glyph keeps the client's own colour.
+      if holder ~= "pending" then
+        hl(buf, 1, col - 1 + #icons.unlocked, #meta - col + 1 - #icons.unlocked, theme.client_hl(holder))
+      end
     end
   end
   hl(buf, 2, 0, #("─") * width, "NotesDivider")
@@ -638,6 +752,21 @@ local function highlight_body_tags(buf)
         end
         at = to + 1
       end
+
+      -- `@path` — what the note hands to an agent as context. Marked so it
+      -- reads as a reference and not as prose.
+      for _, path in ipairs(refs.contexts(line)) do
+        local from = line:find("@" .. path, 1, true)
+        if from then
+          pcall(vim.api.nvim_buf_set_extmark, buf, body_ns, row - 1, from - 1, {
+            end_col = from + #path,
+            hl_group = "NotesContext",
+            -- The glyph is virtual: the file on disk stays plain markdown.
+            virt_text = { { (path:sub(-1) == "/" and icons.notebook or icons.context) .. " ", "NotesContext" } },
+            virt_text_pos = "inline",
+          })
+        end
+      end
     end
   end
 end
@@ -663,6 +792,9 @@ local save_timer = nil
 -- Declared here and defined further down: switching workbook has to restart
 -- the filesystem watcher, and that lives with the rest of the agent code.
 local on_external_change
+-- Same reason: a refused save (the file moved under us) has to repaint the
+-- note, and `show_note` is defined just below.
+local show_note
 
 local function flush()
   if save_timer then
@@ -672,9 +804,24 @@ local function flush()
     end
     save_timer = nil
   end
-  if S.dirty_note then
-    data.save(S.dirty_note)
-    S.dirty_note = nil
+  local note = S.dirty_note
+  S.dirty_note = nil
+  if note and data.save(note) == false then
+    -- An agent wrote into the note while we were holding an edit. Writing
+    -- ours would have erased its whole write, so the disk wins and we say so
+    -- out loud: the edit of the last second or so is gone.
+    local fresh = data.reload_note(note.path)
+    if fresh then
+      fresh.unread = true
+    end
+    vim.notify(
+      ("%s changed on disk — your last edit was not saved"):format(note.title),
+      vim.log.levels.WARN
+    )
+    if is_open() then
+      render_list()
+      show_note()
+    end
   end
 end
 
@@ -696,7 +843,7 @@ local function save_body()
   save_timer:start(800, 0, vim.schedule_wrap(flush))
 end
 
-local function show_note()
+function show_note()
   flush()
   local note = current_note()
   if note then
@@ -715,33 +862,48 @@ local function geometry()
   local col = math.floor((cols - w) / 2)
   local row = math.floor((rows - h) / 2) - 1
 
-  -- On narrow screens the panes give up width before the editor does: a tight
-  -- list is still readable, a 10-column editor is not.
-  local sw = math.max(16, math.min(M.config.sidebar_width, math.floor(w * 0.2)))
-  local lw = math.max(22, math.min(M.config.list_width, math.floor(w * 0.32)))
-  local ew = w - sw - lw - 2 -- the two divider columns
+  -- Everything below is in frame-buffer coordinates: cell (0,0) of the frame
+  -- buffer is the one just inside the frame's own border, at (row+1, col+1).
+  --
+  -- Across the width: a padding column, the sidebar, a seam, the list, a
+  -- seam, the editor, a padding column. Top and bottom keep a spare row the
+  -- same way. Those padding cells and seams are not decoration for its own
+  -- sake: they are where the box around the focused pane is drawn, and the
+  -- only free cells there are — the panes are floats and paint over the
+  -- frame everywhere else.
+  local inner = w - 2
+  local sw = math.max(16, math.min(M.config.sidebar_width, math.floor(inner * 0.2)))
+  local lw = math.max(22, math.min(M.config.list_width, math.floor(inner * 0.32)))
+  -- Two seams and one padding column of breathing room for the note text,
+  -- which comes from the file and cannot carry indentation of its own.
+  local ew = inner - sw - lw - 3
   if ew < 24 then
     return nil
   end
 
-  -- Careful: on a float WITH a border, row/col place the outer box (border
-  -- included); on a float WITHOUT one they place the text. That is why the
-  -- panes sit one row and one column inside the frame.
-  local irow, icol = row + 1, col + 1
+  local prow, ph = 1, h - 2 -- the panes live between the spare rows
+  local sidebar_x, list_x, editor_x = 1, sw + 2, sw + lw + 4
+  local function screen(x, y)
+    return { row = row + 1 + y, col = col + 1 + x }
+  end
 
-  -- The editor gets padding of its own: its text comes from the note and
-  -- cannot carry baked-in indentation, so the window provides the breathing
-  -- room instead.
-  local pad = 2
-  local ecol = icol + sw + lw + 2 + pad
-  local ewidth = ew - pad - 1
+  local sidebar, list = screen(sidebar_x, prow), screen(list_x, prow)
+  local header, body = screen(editor_x, prow), screen(editor_x, prow + 3)
 
   return {
     frame = { row = row, col = col, width = w, height = h },
-    sidebar = { row = irow, col = icol, width = sw, height = h },
-    list = { row = irow, col = icol + sw + 1, width = lw, height = h },
-    header = { row = irow, col = ecol, width = ewidth, height = 3 },
-    body = { row = irow + 3, col = ecol, width = ewidth, height = h - 3 },
+    sidebar = { row = sidebar.row, col = sidebar.col, width = sw, height = ph },
+    list = { row = list.row, col = list.col, width = lw, height = ph },
+    header = { row = header.row, col = header.col, width = ew, height = 3 },
+    body = { row = body.row, col = body.col, width = ew, height = ph - 3 },
+    -- The box of each pane, in frame-buffer columns. Adjacent boxes share
+    -- their seam column on purpose: the focused one is drawn last and wins
+    -- it, so the line between two panes belongs to whichever you are in.
+    boxes = {
+      sidebar = { from = 0, to = sw + 1 },
+      list = { from = sw + 1, to = sw + lw + 2 },
+      body = { from = sw + lw + 2, to = w - 1 },
+    },
   }
 end
 
@@ -795,6 +957,26 @@ end
 
 -- The focused pane keeps a bright selection bar while the others dim theirs.
 -- That is the only focus cue: the real cursor is hidden inside the panes.
+-- Which pane you are in, said by fading the others. `winblend` is the right
+-- lever here and not a highlight group: the panes are painted with extmarks,
+-- so changing Normal would leave every coloured thing — tags, icons, titles —
+-- just as bright as before. The blend takes the whole window down at once.
+local function dim_unfocused()
+  local amount = M.config.dim_unfocused or 0
+  -- The header belongs to the body: they are one editor in two windows.
+  for _, pane in ipairs({ "sidebar", "list", "header", "body" }) do
+    local win = S.wins[pane]
+    if win and vim.api.nvim_win_is_valid(win) then
+      local active = pane == S.focus or (pane == "header" and S.focus == "body")
+      vim.wo[win].winblend = active and 0 or amount
+    end
+  end
+  -- The edges are the cue; they live in the frame, so it has to be repainted.
+  if S.bufs.frame and S.geo then
+    render_frame()
+  end
+end
+
 local function update_focus()
   if not is_open() then
     return
@@ -809,6 +991,7 @@ local function update_focus()
   if S.focus ~= before then
     render_sidebar()
     render_list()
+    dim_unfocused()
   end
   -- The body is editable, so the cursor has to be visible there.
   if cur == S.wins.body then
@@ -974,6 +1157,154 @@ local function new_note()
   end)
 end
 
+-- The notebook under the sidebar cursor, or nil when the selection is not a
+-- notebook row.
+local function selected_notebook()
+  local item = S.sidebar_items[S.sidebar_idx]
+  local f = item and item.filter
+  return f and f.kind == "notebook" and f.value or nil
+end
+
+-- A notebook is a directory. New ones are nested under the selected notebook,
+-- so the tree can be built from the sidebar without leaving it.
+local function new_notebook()
+  local parent = selected_notebook()
+  vim.ui.input({ prompt = ("New notebook%s: "):format(parent and (" in " .. parent) or "") }, function(name)
+    name = name and vim.trim(name) or ""
+    if name == "" then
+      return
+    end
+    local ok, why = data.create_notebook(parent and (parent .. "/" .. name) or name)
+    if not ok then
+      return vim.notify(why, vim.log.levels.WARN)
+    end
+    data.load()
+    render_sidebar()
+    render_list()
+  end)
+end
+
+local function delete_notebook()
+  local name = selected_notebook()
+  if not name then
+    return vim.notify("Select a notebook in the sidebar first", vim.log.levels.INFO)
+  end
+  vim.ui.select({ "No", "Yes" }, { prompt = ("Delete the notebook \"%s\"?"):format(name) }, function(answer)
+    if answer ~= "Yes" then
+      return
+    end
+    local ok, why = data.delete_notebook(name)
+    if not ok then
+      return vim.notify(why, vim.log.levels.WARN)
+    end
+    if S.filter.kind == "notebook" and S.filter.value == name then
+      S.filter = { kind = "all" }
+      S.sidebar_idx = 1
+    end
+    data.load()
+    render_sidebar()
+    render_list()
+    show_note()
+  end)
+end
+
+-- ------------------------------------------------------- context (@path)
+
+-- What there is to hand to an agent, from the workbook root: every tracked
+-- file plus the folders they live in. `git ls-files` is the right list in a
+-- repo — it already skips build output and everything in .gitignore. Outside
+-- a repo we walk the tree instead, with a cap, because a notes folder is
+-- small and a home directory is not.
+-- ponytail: 2000 entries is the cap; a repo bigger than that wants a real
+-- fuzzy finder fed lazily, not a list.
+local function context_candidates(root)
+  local files = vim.fn.systemlist({ "git", "-C", root, "ls-files" })
+  if vim.v.shell_error ~= 0 then
+    files = {}
+    for name, kind in vim.fs.dir(root, { depth = 4 }) do
+      if kind == "file" and not name:match("^%.") and #files < 2000 then
+        table.insert(files, name)
+      end
+    end
+  end
+
+  local dirs, seen, out = {}, {}, {}
+  for _, file in ipairs(files) do
+    local dir = vim.fn.fnamemodify(file, ":h")
+    while dir ~= "." and dir ~= "/" and not seen[dir] do
+      seen[dir] = true
+      table.insert(dirs, dir .. "/")
+      dir = vim.fn.fnamemodify(dir, ":h")
+    end
+  end
+  table.sort(dirs)
+  vim.list_extend(out, dirs)
+  vim.list_extend(out, files)
+  return out
+end
+
+-- Where a `@path` is resolved from: the workbook root while the panel is on a
+-- repo, the repo of the file being edited outside it, the vault otherwise.
+function M.context_root(buf)
+  if S.workbook then
+    return S.workbook.root
+  end
+  local name = buf and vim.api.nvim_buf_get_name(buf) or ""
+  if name ~= "" then
+    local repo = workbooks.git_root(vim.fs.dirname(name))
+    if repo then
+      return repo
+    end
+  end
+  return data.config.dir
+end
+
+-- Candidates, cached: a completion menu asks on every keystroke and
+-- `git ls-files` is not free.
+local candidate_cache = {}
+function M.context_candidates(root)
+  local hit = candidate_cache[root]
+  if hit and vim.uv.now() - hit.at < 10000 then
+    return hit.items
+  end
+  local items = context_candidates(root)
+  candidate_cache[root] = { items = items, at = vim.uv.now() }
+  return items
+end
+
+-- Pick a file or a folder and drop it into the note as `@path`. That is all
+-- an agent needs: it already holds the note, and it reads the files itself.
+local function insert_context()
+  local root = S.workbook and S.workbook.root or data.config.dir
+  local items = context_candidates(root)
+  if #items == 0 then
+    return vim.notify("Nothing to hand over in " .. root, vim.log.levels.WARN)
+  end
+  vim.ui.select(items, {
+    prompt = ("Context from %s:"):format(vim.fn.fnamemodify(root, ":t")),
+    format_item = function(item)
+      return (item:sub(-1) == "/" and icons.notebook or icons.context) .. " " .. item
+    end,
+  }, function(choice)
+    if not choice then
+      return
+    end
+    local buf, win = S.bufs.body, S.wins.body
+    if not (buf and win and vim.api.nvim_win_is_valid(win)) then
+      return
+    end
+    local row, col = unpack(vim.api.nvim_win_get_cursor(win))
+    local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
+    -- A space in front unless the line is empty or already ends in one.
+    local lead = (col == 0 or line:sub(col, col):match("%s")) and "" or " "
+    local text = lead .. "@" .. choice
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_text(buf, row - 1, col, row - 1, col, { text })
+    pcall(vim.api.nvim_win_set_cursor, win, { row, col + #text })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+  end)
+end
+
 local function reload()
   flush()
   agents.refresh(data.config.dir)
@@ -1032,10 +1363,19 @@ local COMMANDS = {
       { "p", "Pin or unpin" },
       { "s", "Cycle status" },
       { "d", "Trash (nothing is deleted: moves to .trash/)" },
+      { "@", "Pick a file or folder as context for the agent (@path)" },
       { "y", "Copy the note reference — hands it to one agent" },
       { "x", "Take it back from the agent holding it" },
-      { "o", "Open the note in a buffer, outside the panel" },
-      { "g...", "The same from inside the note: gT, gp, gs, gy, go" },
+      { "O", "Open the note in a buffer, outside the panel" },
+      { "g...", "The same from inside the note: gT, gp, gs, gy" },
+    },
+  },
+  {
+    group = "Notebooks",
+    items = {
+      { "N", "New notebook (nested under the selected one)" },
+      { "D", "Delete the selected notebook — only if it is empty" },
+      { "m", "Move the note to another notebook" },
     },
   },
   {
@@ -1378,12 +1718,31 @@ local function goto_ref()
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 
   local ref = refs.parse(lines[row] or "")
+  local root = S.workbook and S.workbook.root or data.config.dir
+
+  -- No `path:line`? Then an `@path` on the line, which is the other way a
+  -- note points at something: a whole file or folder, not one line of it.
   if not ref then
-    vim.notify("No `path:line` reference on this line", vim.log.levels.WARN)
+    local context = refs.contexts(lines[row] or "")[1]
+    if not context then
+      vim.notify("No `path:line` or @path reference on this line", vim.log.levels.WARN)
+      return
+    end
+    local target = refs.resolve(root, context)
+    if not vim.uv.fs_stat(target) then
+      vim.notify(("@%s does not exist (looked in %s)"):format(context, root), vim.log.levels.ERROR)
+      return
+    end
+    local origin = S.origin
+    pcall(flush)
+    M.close()
+    if origin and vim.api.nvim_win_is_valid(origin) then
+      vim.api.nvim_set_current_win(origin)
+    end
+    vim.cmd.edit(vim.fn.fnameescape(target))
     return
   end
 
-  local root = S.workbook and S.workbook.root or data.config.dir
   local anchor = refs.anchor(lines, row)
   local origin = S.origin
   pcall(flush)
@@ -1406,7 +1765,13 @@ local function setup_keymaps()
     end, "Previous pane")
     map(buf, "<C-c>", M.close, "Close notes")
     map(buf, "n", new_note, "New note")
+    map(buf, "N", new_notebook, "New notebook")
+    map(buf, "D", delete_notebook, "Delete the selected notebook (must be empty)")
     map(buf, "R", reload, "Reload from disk")
+    map(buf, "@", insert_context, "Hand a file or folder to the agent (@path)")
+    map(buf, "O", function()
+      M.open_in_buffer()
+    end, "Open the note in a buffer, outside the panel")
     map(buf, "w", pick_workbook, "Switch workbook")
     map(buf, "W", new_workbook, "Make a folder a workbook")
     map(buf, "M", build_map, "Map this repo")
@@ -1644,22 +2009,6 @@ local function setup_keymaps()
     rerender_keeping(note.id)
   end
 
-  -- Open the note as an ordinary buffer, outside the app. The panel closes:
-  -- you asked for the file, not for a preview of it.
-  local function open_in_buffer()
-    local note = current_note()
-    if not note then
-      return
-    end
-    local path, origin = note.path, S.origin
-    pcall(flush)
-    M.close()
-    if origin and vim.api.nvim_win_is_valid(origin) then
-      vim.api.nvim_set_current_win(origin)
-    end
-    vim.cmd.edit(vim.fn.fnameescape(path))
-  end
-
   -- The actions act on the selected note, so they work from every pane. In
   -- the sidebar and the list they are the bare letter; in the body, where you
   -- are typing, they go behind `g` — a notes editor that eats `p`, `d`, `r`
@@ -1673,7 +2022,6 @@ local function setup_keymaps()
     { "s", cycle_status, "Cycle status" },
     { "y", share_note, "Copy the note reference (hands it to one agent)" },
     { "x", revoke_note, "Take the note back from the agent holding it" },
-    { "o", open_in_buffer, "Open the note in a buffer, outside the panel" },
   }
 
   for _, action in ipairs(NOTE_ACTIONS) do
@@ -1792,41 +2140,55 @@ local function setup_autocmds()
   })
 end
 
--- An external write (an agent, a git pull, a sync client) refreshes the note
--- in place: amber dot in the list, a brief flash on the row, and the body
--- reloaded when it is the note on screen.
-local flash_timer = nil
+-- An external write (an agent, a git pull, a sync client) refreshes the notes
+-- in place: bell and amber tint in the list, and the body reloaded
+-- when it is the note on screen.
+--
+-- The event's filename is NOT trusted. macOS coalesces filesystem events, so
+-- a burst that touches both a note and the activity log can arrive as a
+-- single notification naming only the log — which is exactly how an agent
+-- writes. Every sweep therefore compares mtimes against what is in memory and
+-- reloads whatever actually moved, including files the panel had never seen.
+-- ponytail: one stat() per note per sweep. Fine for a vault of this size;
+-- revisit if it ever holds thousands.
 function on_external_change(kind, path)
   if not is_open() then
     return
   end
-  if kind == "log" then
-    render_sidebar()
-    return
-  end
 
-  local note = data.reload_note(path)
-  if note then
-    note.unread = true
-    note.flash = "write"
-    if flash_timer and not flash_timer:is_closing() then
-      flash_timer:stop()
-      flash_timer:close()
+  -- Every known note whose file no longer matches the copy in memory, plus
+  -- the path the watcher happened to name (which may be one we do not know
+  -- about yet, i.e. a note an agent just created).
+  local stale = {}
+  for _, note in ipairs(data.notes) do
+    if data.disk_changed(note) ~= false then -- true, or nil for a file that is gone
+      stale[note.path] = true
     end
-    flash_timer = assert(vim.uv.new_timer())
-    flash_timer:start(1200, 0, vim.schedule_wrap(function()
-      note.flash = nil
-      if is_open() then
-        render_list()
-      end
-    end))
+  end
+  if kind == "note" and path then
+    stale[path] = true
   end
 
+  local changed = {}
+  for p in pairs(stale) do
+    local note = data.reload_note(p)
+    if note then
+      note.unread = true
+      table.insert(changed, note)
+    end
+  end
   local open_note = current_note()
   render_sidebar()
   render_list()
-  if open_note and note and open_note.path == note.path then
-    show_note()
+  for _, note in ipairs(changed) do
+    if open_note and open_note.path == note.path then
+      show_note() -- clears `unread`: you are looking at the note...
+      -- ...unless you are not. Reading it means being in the editor; with the
+      -- focus anywhere else the note stays marked as needing a look.
+      note.unread = S.focus ~= "body" or nil
+      render_list()
+      break
+    end
   end
 end
 
@@ -1867,6 +2229,13 @@ local function fade_in()
   for _, entry in ipairs({ { "frame", 0 }, { "sidebar", 30 }, { "list", 55 }, { "header", 75 }, { "body", 75 } }) do
     fade(S.wins[entry[1]], entry[2])
   end
+  -- The fade ends on winblend 0 for every pane, so the focus dim goes on
+  -- after it, not before.
+  vim.defer_fn(function()
+    if is_open() then
+      dim_unfocused()
+    end
+  end, 260)
 end
 
 -- -------------------------------------------------------------------- API
@@ -1995,6 +2364,8 @@ function M.open()
 
   if M.config.animate then
     fade_in()
+  else
+    dim_unfocused()
   end
 end
 
@@ -2019,6 +2390,11 @@ function M.setup(opts)
   end
   M.config = vim.tbl_extend("force", M.config, opts)
   M.config.home = data.config.dir
+  -- { kiro = "X" } — matched by substring against the client's name, newest
+  -- first, so an entry here beats the built-in one.
+  for name, glyph in pairs(opts.client_icons or {}) do
+    table.insert(icons.clients, 1, { name:lower(), glyph })
+  end
 end
 
 --- Append the cursor line (or a range) of the current buffer to the map of the
@@ -2103,7 +2479,33 @@ function M.goto_capture(note)
   end
 end
 
+-- The selected note as an ordinary file, outside the app. The panel closes:
+-- you asked for the buffer, not for a preview of it. A command rather than a
+-- key — it is a way out of the app, not an action inside it.
+function M.open_in_buffer()
+  if not is_open() then
+    return vim.notify("Open the notes panel first", vim.log.levels.INFO)
+  end
+  local note = current_note()
+  if not note then
+    return vim.notify("No note selected", vim.log.levels.INFO)
+  end
+  local path, origin = note.path, S.origin
+  pcall(flush)
+  M.close()
+  if origin and vim.api.nvim_win_is_valid(origin) then
+    vim.api.nvim_set_current_win(origin)
+  end
+  vim.cmd.edit(vim.fn.fnameescape(path))
+end
+
 vim.api.nvim_create_user_command("Notes", M.toggle, { desc = "Notes" })
+
+vim.api.nvim_create_user_command(
+  "NotesOpen",
+  M.open_in_buffer,
+  { desc = "Open the selected note in a buffer, outside the panel" }
+)
 
 -- Works from any buffer, with or without a range:
 --

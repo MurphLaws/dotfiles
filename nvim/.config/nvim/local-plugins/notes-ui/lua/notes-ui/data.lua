@@ -196,6 +196,10 @@ local function read_note(path, notebook)
     note_id = fields.id,
     unread = false,
     mtime = stat.mtime.sec,
+    -- Seconds are too coarse to tell two writes apart: your save and an
+    -- agent's write land inside the same second all the time. The nanosecond
+    -- half is what the conflict check and the watcher sweep actually read.
+    mtime_ns = stat.mtime.nsec or 0,
     date = relative_age(stat.mtime.sec),
     front = front,
     body = #body > 0 and body or { "" },
@@ -288,7 +292,42 @@ end
 
 -- Serializes a note back to its file, preserving every frontmatter field it
 -- did not come to change.
+-- Timestamp of the file as it is on disk right now: seconds plus nanoseconds.
+local function stamp(path)
+  local stat = vim.uv.fs_stat(path)
+  if not stat then
+    return nil
+  end
+  return stat.mtime.sec, stat.mtime.nsec or 0
+end
+
+-- Has the file moved since we read it? `nil` means it is gone.
+function M.disk_changed(note)
+  local sec, nsec = stamp(note.path)
+  if not sec then
+    return nil
+  end
+  return sec ~= note.mtime or nsec ~= (note.mtime_ns or 0)
+end
+
+-- Stricter: the file is *newer*, so writing our copy would erase someone
+-- else's work.
+function M.disk_newer(note)
+  local sec, nsec = stamp(note.path)
+  if not sec then
+    return false
+  end
+  return sec > note.mtime or (sec == note.mtime and nsec > (note.mtime_ns or 0))
+end
+
+-- Writes the note. Returns false — and writes nothing — when the file moved
+-- on disk since we last read it: that is an agent (or a sync client) having
+-- written into the note, and the panel's pending save would erase the whole
+-- thing. The disk wins; the caller reloads and says so.
 function M.save(note)
+  if note.mtime and M.disk_newer(note) then
+    return false
+  end
   local front = vim.deepcopy(note.front or {})
   set_front(front, "status", note.status or "none")
   set_front(front, "pinned", tostring(note.pinned or false))
@@ -305,8 +344,12 @@ function M.save(note)
   vim.fn.mkdir(vim.fn.fnamemodify(note.path, ":h"), "p")
   require("notes-ui.agents").claim(note.path) -- so the watcher ignores the echo
   vim.fn.writefile(lines, note.path)
-  note.mtime = os.time()
+  -- From the file, not the clock: the watcher sweep compares timestamps, and
+  -- a drift here would flag our own save as an agent's write.
+  local sec, nsec = stamp(note.path)
+  note.mtime, note.mtime_ns = sec or os.time(), nsec or 0
   note.date = relative_age(note.mtime)
+  return true
 end
 
 -- Creates an empty note in `notebook` (a path relative to the notes dir, or
@@ -345,6 +388,34 @@ function M.create(title, notebook)
   M.save(note)
   table.insert(M.notes, 1, note)
   return note
+end
+
+-- A notebook is just a directory, so creating one is a mkdir and deleting one
+-- is an rmdir. Deleting refuses unless the directory is empty: notes are
+-- never destroyed here, that is what the trash is for.
+function M.create_notebook(name)
+  local dir = M.config.dir .. "/" .. name
+  if vim.uv.fs_stat(dir) then
+    return false, "that notebook already exists"
+  end
+  vim.fn.mkdir(dir, "p")
+  return true
+end
+
+function M.delete_notebook(name)
+  local dir = M.config.dir .. "/" .. name
+  if vim.fn.isdirectory(dir) == 0 then
+    return false, "no such notebook"
+  end
+  local entries = vim.fn.readdir(dir) or {}
+  if #entries > 0 then
+    return false, ("%s is not empty — move or trash its %d item%s first")
+      :format(name, #entries, #entries == 1 and "" or "s")
+  end
+  if vim.fn.delete(dir, "d") ~= 0 then
+    return false, "could not remove the directory"
+  end
+  return true
 end
 
 -- Moves a note to .trash/ instead of deleting it. Nothing is ever removed.

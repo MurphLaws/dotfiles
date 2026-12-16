@@ -10,9 +10,13 @@ return {
 		sources = {
 			default = { "lsp", "path", "snippets", "buffer" },
 			per_filetype = {
-				-- En notas solo interesan links (LSP) y rutas; snippets/buffer
-				-- meten fechas y palabras sueltas en el menú de [[.
-				markdown = { "lsp", "path" },
+				-- En notas solo interesan links (LSP), rutas y el `@ruta` que
+				-- entrega archivos del repo al agente; snippets/buffer meten
+				-- fechas y palabras sueltas en el menú de [[.
+				markdown = { "lsp", "path", "notes_context" },
+			},
+			providers = {
+				notes_context = { name = "@path", module = "notes-ui.blink" },
 			},
 		},
 	},

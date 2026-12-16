@@ -33,12 +33,41 @@ vim.keymap.set("x", "<leader>p", [["_dP]])
 -- Delete without changing clipboard
 vim.keymap.set({ "n", "v" }, "<leader>d", [["_d]], { desc = "Delete without changing clipboard" })
 
--- Copy filepath to the clipboard
-vim.keymap.set("n", "<leader>fp", function()
-	local filePath = vim.fn.expand("%:~") -- Gets the file path relative to the home directory
-	vim.fn.setreg("+", filePath) -- Copy the file path to the clipboard register
-	print("File path copied to clipboard: " .. filePath)
-end, { desc = "Copy file path to clipboard" })
+-- Copiar la posición actual como `ruta:línea`, que es la forma en que un
+-- agente (Claude Code, Copilot, Codex) entiende "mira esto". La ruta va
+-- relativa a la raíz del repo, que es desde donde el agente trabaja; fuera de
+-- un repo, relativa a ~. En visual copia el rango, `ruta:12-40`.
+local function current_location()
+	local absolute = vim.fn.expand("%:p")
+	if absolute == "" then
+		return nil
+	end
+	-- Las dos rutas resueltas antes de compararlas: en macOS /tmp es un enlace
+	-- a /private/tmp, y un repo detrás de un enlace no coincidiría nunca.
+	absolute = vim.fn.resolve(absolute)
+	local root = vim.fs.root(0, ".git")
+	root = root and vim.fn.resolve(root)
+	local path = (root and absolute:sub(1, #root + 1) == root .. "/") and absolute:sub(#root + 2)
+		or vim.fn.fnamemodify(absolute, ":~")
+
+	local from, to = vim.fn.line("."), vim.fn.line(".")
+	if vim.fn.mode():match("^[vV\22]") then
+		from, to = vim.fn.line("v"), vim.fn.line(".")
+		if from > to then
+			from, to = to, from
+		end
+	end
+	return from == to and ("%s:%d"):format(path, from) or ("%s:%d-%d"):format(path, from, to)
+end
+
+vim.keymap.set({ "n", "x" }, "<leader>fp", function()
+	local location = current_location()
+	if not location then
+		return vim.notify("Este buffer no es un archivo", vim.log.levels.WARN)
+	end
+	vim.fn.setreg("+", location)
+	vim.notify(location .. "  → portapapeles")
+end, { desc = "Copy path:line for an agent" })
 
 -- ===== Gists (via `gh` CLI) =====
 -- Picker de tus gists; llama a on_choice({ id, label }) con el elegido.

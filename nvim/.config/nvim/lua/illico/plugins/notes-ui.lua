@@ -8,13 +8,15 @@
 return {
   dir = vim.fn.stdpath("config") .. "/local-plugins/notes-ui",
   name = "notes-ui",
-  cmd = { "Notes", "NotesCapture", "NotesWorkbook" },
+  cmd = { "Notes", "NotesCapture", "NotesWorkbook", "NotesOpen" },
   keys = {
     { "<leader>nn", "<cmd>Notes<cr>", desc = "Notes" },
     -- Capture the code under the cursor (or the selection) into the map of
     -- the repo it belongs to, and land on the line where the note goes.
     { "<leader>nc", ":NotesCapture<cr>", mode = { "n", "x" }, silent = true, desc = "Capture into the repo map" },
     { "<leader>nw", "<cmd>NotesWorkbook<cr>", desc = "Make this repo a workbook" },
+    -- Take the selected note out of the panel and into an ordinary buffer.
+    { "<leader>no", "<cmd>NotesOpen<cr>", desc = "Open the selected note in a buffer" },
   },
   config = function()
     require("notes-ui").setup({
